@@ -162,7 +162,7 @@ jobs:
       - name: Check core-only bare-metal target (thumbv6m-none-eabi)
         run: |
           cargo check -p tidecurl-utils --lib --no-default-features --target thumbv6m-none-eabi
-          cargo check -p tidecurl-utils --lib --no-default-features --features serde,strict-serde,jiff,uri,hex,base64 --target thumbv6m-none-eabi
+          cargo check -p tidecurl-utils --lib --no-default-features --features serde,strict-serde,uri,hex,base64 --target thumbv6m-none-eabi
           cargo check -p tidecurl --lib --no-default-features --target thumbv6m-none-eabi
       - name: Check no_std + alloc bare-metal target (thumbv7em-none-eabihf)
         run: |

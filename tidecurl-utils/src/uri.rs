@@ -4,7 +4,7 @@
 //! implementation until `slatetrade/fulmar` provides a native RFC 3986 URI module.
 //!
 //! [`EndpointRef`] and `ValidatedEndpoint` intentionally redact host, path, and query bytes in
-//! their [`fmt::Debug`] output so API keys embedded in RPC URLs (for example `?api-key=...` or
+//! their [`core::fmt::Debug`] output so API keys embedded in RPC URLs (for example `?api-key=...` or
 //! `/v2/<key>`) are never leaked into diagnostic logs.
 
 use core::fmt;
@@ -333,7 +333,7 @@ impl<'a> EndpointRef<'a> {
 
 /// Owned, validated strict RFC 3986 HTTP(S)/WS(S) endpoint URL backed by [`Utf8Bytes`].
 ///
-/// Redacts host, path, and query contents in [`fmt::Debug`] to prevent accidental secret leaks.
+/// Redacts host, path, and query contents in [`core::fmt::Debug`] to prevent accidental secret leaks.
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 #[derive(Clone, PartialEq, Eq, Hash)]
