@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MAIN_BRANCH: main
+  REQUIRED_WORKFLOWS: ci.yml miri-tb.yml miri-sb.yml macos.yml windows.yml
+
+jobs:
+  verify:
+    name: Verify the release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Verify
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          version=$(jq -r '[.packages[] | select(.name == "tidecurl")][0].version' <<<"$metadata")
+          tag="v$version"
+
+          [[ "$version" != 0.0.0 ]] \
+            || fail "0.0.0 is the placeholder version; release 0.0.1 or later through this workflow."
+
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              [[ "$GITHUB_REF_TYPE" == tag ]] || fail "a release is triggered by a tag push"
+              [[ "$GITHUB_REF_NAME" == "$tag" ]] \
+                || fail "the tag is $GITHUB_REF_NAME, but Cargo.toml says version $version, so the tag must be $tag"
+              ;;
+            workflow_dispatch)
+              [[ "$GITHUB_REF" == "refs/heads/$MAIN_BRANCH" ]] || fail "dispatch this workflow on $MAIN_BRANCH, not on $GITHUB_REF"
+              if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+                fail "tag $tag exists already."
+              fi
+              ;;
+            *) fail "unsupported event $GITHUB_EVENT_NAME" ;;
+          esac
+
+          git rev-parse --quiet --verify "origin/$MAIN_BRANCH^{commit}" >/dev/null \
+            || fail "origin/$MAIN_BRANCH is not in this checkout"
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$MAIN_BRANCH" \
+            || fail "commit ${GITHUB_SHA:0:12} is not on $MAIN_BRANCH."
+
+          bash ci/changelog.sh release "$version" \
+            || fail "CHANGELOG.md needs a dated section for $version."
+
+          require_green() {
+            local workflow=$1 runs
+            runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f branch="$MAIN_BRANCH" -f head_sha="$GITHUB_SHA" -f per_page=100) \
+              || fail "could not read the runs of $workflow."
+            jq -e --arg sha "$GITHUB_SHA" --arg branch "$MAIN_BRANCH" '
+              any(.workflow_runs[];
+                .head_sha == $sha
+                and .head_branch == $branch
+                and .status == "completed"
+                and .conclusion == "success"
+                and (.event == "push" or .event == "workflow_dispatch" or .event == "schedule"))
+            ' <<<"$runs" >/dev/null \
+              || fail "$workflow has no green run on $MAIN_BRANCH for commit ${GITHUB_SHA:0:12}."
+          }
+          for workflow in $REQUIRED_WORKFLOWS; do
+            require_green "$workflow"
+            echo "ok: $workflow is green on ${GITHUB_SHA:0:12}"
+          done
+
+          cargo publish --dry-run --workspace
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+          } >>"$GITHUB_OUTPUT"
+          echo "Verified workspace $version for $tag at ${GITHUB_SHA:0:12}" >>"$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish to crates.io
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Exchange the workflow's identity for a crates.io token
+        id: auth
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Trusted publishing is not set up, so nothing was published
+        if: steps.auth.outcome != 'success'
+        run: |
+          echo "::error::Trusted publishing is not set up or its configuration does not match this run."
+          exit 1
+      - name: cargo publish --workspace
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::the token exchange succeeded but returned no token"
+            exit 1
+          fi
+          cargo publish --workspace
+
+  github-release:
+    name: Create the GitHub Release
+    needs: [verify, publish]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: gh release create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG exists already"
+            exit 0
+          fi
+          bash ci/changelog.sh notes "$VERSION" >"$RUNNER_TEMP/notes.md"
+          args=("$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md")
+          case "$VERSION" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "${args[@]}"

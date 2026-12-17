@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["tidecurl-utils", "tidecurl"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tidesift/tidecurl"
+
+[workspace.dependencies]
+base64-simd = { version = "0.8", default-features = false }
+const-hex = { version = "1.20", default-features = false, features = ["core-error"] }
+fluent-uri = { version = "0.4", default-features = false, features = ["impl-error"] }
+jiff = { version = "1", default-features = false }
+packvec = { version = "0.1.1", default-features = false, features = ["vitrina"] }
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde_json = { version = "1", default-features = false }
+thiserror = { version = "2", default-features = false }
+vitrina = { version = "0.1", default-features = false, features = ["derive"] }
+
+tidecurl-utils = { version = "0.0.1", path = "tidecurl-utils", default-features = false }
+
+[workspace.lints.rust]
+rust_2018_idioms = "warn"
+single_use_lifetimes = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+
+[profile.bench]
+opt-level = 3
+debug = false
+codegen-units = 1
+lto = 'thin'
+incremental = false
+debug-assertions = false
+overflow-checks = false
+rpath = false

@@ -1,0 +1,72 @@
+name: loc
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'COPYRIGHT'
+      - 'LICENSE*'
+      - '**.md'
+      - '**.txt'
+      - 'art'
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'COPYRIGHT'
+      - 'LICENSE*'
+      - '**.md'
+      - '**.txt'
+      - 'art'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  loc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GIST_PAT: ${{ secrets.GIST_PAT }}
+      LOC_GIST_ID: ${{ vars.LOC_GIST_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install tokeit
+        run: cargo install tokeit --force
+      - name: Count lines of code (workspace total + sub-crates)
+        run: |
+          set -euo pipefail
+          crates="tidecurl-utils"
+          tokeit --lang rust
+          mv tokeit.json loc-tidecurl.json
+          for c in $crates; do
+            ( cd "$c" && tokeit --lang rust )
+            mv "$c/tokeit.json" "loc-$c.json"
+          done
+          printf 'tidecurl %s\n' "$crates" > loc-crates.txt
+      - name: Upload all loc to GitHub Gist in one request
+        if: env.GIST_PAT != '' && env.LOC_GIST_ID != '' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.GIST_PAT }}
+          script: |
+            const fs = require('fs');
+            const gistId = process.env.LOC_GIST_ID;
+            const crates = fs.readFileSync('loc-crates.txt', 'utf8').trim().split(/\s+/);
+            const files = {};
+            for (const c of crates) {
+              files[c] = { content: fs.readFileSync(`loc-${c}.json`, 'utf8') };
+            }
+            await github.rest.gists.update({ gist_id: gistId, files });
+      - name: Say so when the upload could not happen
+        if: (env.GIST_PAT == '' || env.LOC_GIST_ID == '') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          echo "::warning::GIST_PAT or LOC_GIST_ID is not set, so LoC JSON files were counted but not uploaded."

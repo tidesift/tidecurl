@@ -1,0 +1,32 @@
+[package]
+name = "tidecurl"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/tidecurl"
+description = "Umbrella Rust SDK for the TideSift *curl perpetual DEX client family"
+keywords = ["dex", "perpetuals", "trading", "sans-io", "http"]
+categories = ["api-bindings", "network-programming", "no-std"]
+
+[features]
+default = ["std"]
+alloc = ["tidecurl-utils/alloc"]
+std = ["tidecurl-utils/std"]
+serde = ["tidecurl-utils/serde"]
+strict-serde = ["serde", "tidecurl-utils/strict-serde"]
+jiff = ["tidecurl-utils/jiff"]
+uri = ["tidecurl-utils/uri"]
+hex = ["tidecurl-utils/hex"]
+base64 = ["tidecurl-utils/base64"]
+
+[dependencies]
+tidecurl-utils.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

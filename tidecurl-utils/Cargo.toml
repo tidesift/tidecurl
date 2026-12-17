@@ -1,0 +1,70 @@
+[package]
+name = "tidecurl-utils"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/tidecurl-utils"
+description = "Shared no_std Sans-I/O protocol utilities for the TideSift *curl client family"
+keywords = ["dex", "sans-io", "protocol", "trading", "no-std"]
+categories = ["api-bindings", "network-programming", "no-std"]
+
+[features]
+default = ["std"]
+alloc = [
+  "dep:serde_json",
+  "base64-simd?/alloc",
+  "const-hex?/alloc",
+  "fluent-uri?/alloc",
+  "jiff?/alloc",
+  "packvec/alloc",
+  "serde?/alloc",
+  "serde_json?/alloc",
+  "vitrina/alloc",
+]
+std = [
+  "dep:serde_json",
+  "base64-simd?/std",
+  "base64-simd?/detect",
+  "const-hex?/std",
+  "fluent-uri?/std",
+  "jiff?/std",
+  "packvec/std",
+  "serde?/std",
+  "serde_json?/std",
+  "thiserror/std",
+  "vitrina/std",
+]
+serde = [
+  "dep:serde",
+  "jiff?/serde",
+  "packvec/serde",
+]
+strict-serde = ["serde"]
+jiff = ["dep:jiff"]
+uri = ["dep:fluent-uri"]
+hex = ["dep:const-hex"]
+base64 = ["dep:base64-simd"]
+
+[dependencies]
+packvec.workspace = true
+thiserror.workspace = true
+vitrina.workspace = true
+
+base64-simd = { workspace = true, optional = true }
+const-hex = { workspace = true, optional = true }
+fluent-uri = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

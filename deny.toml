@@ -1,0 +1,33 @@
+# The policy `cargo deny` checks the dependency tree against, run by `.github/workflows/deny.yml`.
+# A field that is not set here has the tool's default. The reference is
+# https://embarkstudios.github.io/cargo-deny/
+
+[advisories]
+# The default database, RustSec's. A yanked release fails the check.
+yanked = "deny"
+
+[licenses]
+# The workspace's own licenses, plus permissive licenses required by the dependency tree.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Unicode-3.0",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT-0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+]
+# Check dev-dependencies as well so contributors and CI audit the complete tree.
+include-dev = true
+
+[bans]
+# Two versions of one crate are worth seeing and rarely worth failing a run for.
+multiple-versions = "warn"
+
+[sources]
+# crates.io only: no other registry and no git dependency.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,358 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - '**.txt'
+  pull_request:
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - '**.txt'
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 1 * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -C debuginfo=0 -C codegen-units=16
+  RUST_BACKTRACE: 1
+
+jobs:
+  rustfmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt
+      - name: cargo +stable fmt --all -- --check
+        run: cargo +stable fmt --all -- --check
+
+  clippy:
+    name: clippy
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-clippy-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-clippy-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: Clippy across feature combinations
+        run: |
+          cargo hack clippy -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --tests --keep-going -- -D warnings
+          cargo clippy -p tidecurl-utils --no-default-features --features alloc,serde,strict-serde,jiff,uri,hex,base64 --tests -- -D warnings
+          cargo hack clippy -p tidecurl --feature-powerset --depth 2 --exclude-features default --tests --keep-going -- -D warnings
+      - name: cargo clippy --workspace --all-features --all-targets
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+  build:
+    name: build
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-build-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-build-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: Build across feature combinations
+        run: |
+          cargo hack build -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --keep-going
+          cargo build -p tidecurl-utils --no-default-features --features alloc,serde,strict-serde,jiff,uri,hex,base64
+          cargo hack build -p tidecurl --feature-powerset --depth 2 --exclude-features default --keep-going
+          cargo build --workspace --all-features --all-targets
+
+  test:
+    name: test
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-test-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: Test across feature combinations and in release mode
+        run: |
+          cargo hack test -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --keep-going
+          cargo test -p tidecurl-utils --no-default-features --features alloc,serde,strict-serde,jiff,uri,hex,base64
+          cargo hack test -p tidecurl --feature-powerset --depth 2 --exclude-features default --keep-going
+          cargo test --release --workspace --all-features
+      - name: Test documentation examples
+        run: cargo test --workspace --all-features --doc
+
+  no-std:
+    name: no-std
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-no-std-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-no-std-
+      - name: Install Rust and bare-metal targets
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add thumbv6m-none-eabi thumbv7em-none-eabihf
+      - name: Check core-only bare-metal target (thumbv6m-none-eabi)
+        run: |
+          cargo check -p tidecurl-utils --lib --no-default-features --target thumbv6m-none-eabi
+          cargo check -p tidecurl-utils --lib --no-default-features --features serde,strict-serde,jiff,uri,hex,base64 --target thumbv6m-none-eabi
+          cargo check -p tidecurl --lib --no-default-features --target thumbv6m-none-eabi
+      - name: Check no_std + alloc bare-metal target (thumbv7em-none-eabihf)
+        run: |
+          cargo check -p tidecurl-utils --lib --no-default-features --target thumbv7em-none-eabihf
+          cargo check -p tidecurl-utils --lib --no-default-features --features alloc --target thumbv7em-none-eabihf
+          cargo check -p tidecurl-utils --lib --no-default-features --features alloc,serde,strict-serde,jiff,uri,hex,base64 --target thumbv7em-none-eabihf
+          cargo check -p tidecurl --lib --no-default-features --features alloc,serde,strict-serde,jiff,uri,hex,base64 --target thumbv7em-none-eabihf
+
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read declared MSRV from Cargo.toml
+        id: msrv
+        run: |
+          version=$( { grep -m1 '^rust-version' Cargo.toml || true; } | sed -E 's/^rust-version *= *"([^"]+)".*/\1/')
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::could not read a rust-version such as \"1.95\" from Cargo.toml (got '$version')"
+            exit 1
+          fi
+          echo "Declared MSRV: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "MSRV=$version" >> "$GITHUB_ENV"
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-msrv-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-msrv-
+      - name: Resolve dependencies for the declared MSRV
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable generate-lockfile
+      - name: Install Rust ${{ steps.msrv.outputs.version }}
+        run: rustup toolchain install "$MSRV" --profile minimal --no-self-update
+      - name: The toolchain really is ${{ steps.msrv.outputs.version }}
+        run: |
+          got=$(rustc "+$MSRV" --version)
+          echo "$got"
+          case "$got" in
+            "rustc $MSRV."* | "rustc $MSRV "*) ;;
+            *)
+              echo "::error::asked rustup for $MSRV and got '$got'; this job is not testing the declared floor"
+              exit 1
+              ;;
+          esac
+      - name: cargo +${{ steps.msrv.outputs.version }} check --lib, features
+        run: |
+          cargo "+$MSRV" check -p tidecurl-utils --lib --no-default-features
+          cargo "+$MSRV" check -p tidecurl-utils --lib --no-default-features --features alloc
+          cargo "+$MSRV" check -p tidecurl-utils --lib --no-default-features --features std
+          cargo "+$MSRV" check -p tidecurl-utils --lib --no-default-features --features alloc,serde,jiff,uri,hex,base64
+          cargo "+$MSRV" check -p tidecurl --lib --no-default-features
+          cargo "+$MSRV" check --workspace --lib --all-features
+
+  doc:
+    name: doc
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-doc-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-doc-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps
+      - name: cargo doc --workspace --no-default-features --no-deps
+        run: cargo doc --workspace --no-default-features --no-deps
+      - name: Install Rust (nightly, for the docs.rs configuration)
+        run: rustup toolchain install nightly --profile minimal --no-self-update
+      - name: cargo +nightly doc --workspace --all-features --no-deps, with --cfg docsrs
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
+        run: cargo +nightly doc --workspace --all-features --no-deps
+
+  cross:
+    name: cross
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-unknown-linux-gnu
+          - aarch64-linux-android
+          - aarch64-unknown-linux-musl
+          - i686-linux-android
+          - x86_64-linux-android
+          - i686-pc-windows-gnu
+          - x86_64-pc-windows-gnu
+          - i686-unknown-linux-gnu
+          - powerpc64-unknown-linux-gnu
+          - riscv64gc-unknown-linux-gnu
+          - wasm32-unknown-unknown
+          - wasm32-unknown-emscripten
+          - wasm32-wasip1
+          - wasm32-wasip1-threads
+          - wasm32-wasip2
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cross-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cross-${{ matrix.target }}-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Check ${{ matrix.target }}
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo check -p tidecurl-utils --lib --no-default-features --features alloc,serde,jiff,uri,hex,base64 --target ${{ matrix.target }}
+          cargo check -p tidecurl-utils --lib --no-default-features --features std,serde,jiff,uri,hex,base64 --target ${{ matrix.target }}
+          cargo check -p tidecurl --lib --no-default-features --features std,serde,jiff,uri,hex,base64 --target ${{ matrix.target }}
+
+  sanitizer:
+    name: sanitizer
+    strategy:
+      fail-fast: false
+      matrix:
+        san: [address]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-san-${{ matrix.san }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-san-${{ matrix.san }}-
+      - name: Install Rust (nightly, with rust-src for -Zbuild-std)
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update --component rust-src
+          rustup default nightly
+      - name: ci/sanitizer.sh
+        run: bash ci/sanitizer.sh x86_64-unknown-linux-gnu ${{ matrix.san }}
+
+  publish-dry-run:
+    name: publish-dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-publish-dry-run-v2-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-publish-dry-run-v2-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: cargo publish --dry-run --workspace
+        run: |
+          rm -rf "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-* target/package
+          cargo publish --dry-run --workspace
+
+  changelog:
+    name: changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: ci/changelog.sh selftest
+        run: bash ci/changelog.sh selftest
+      - name: ci/changelog.sh check
+        run: bash ci/changelog.sh check
