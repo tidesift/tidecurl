@@ -114,6 +114,7 @@ fn raw_http_request_and_response_helpers_work() {
     b"{\"error\":\"rate_limited\"}".to_vec(),
   );
   assert_eq!(resp.status_code(), 429);
+  assert_eq!(resp.retry_after(), Some(Duration::from_secs(42)));
   assert_eq!(resp.retry_after_secs(), Some(42));
   assert_eq!(resp.header_str(&CONTENT_TYPE), Some(CONTENT_TYPE_JSON));
   assert_eq!(resp.into_body(), b"{\"error\":\"rate_limited\"}");

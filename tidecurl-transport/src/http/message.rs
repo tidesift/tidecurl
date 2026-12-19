@@ -1,4 +1,4 @@
-use core::net::SocketAddr;
+use core::{net::SocketAddr, time::Duration};
 
 use ::http::{
   HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header::RETRY_AFTER,
@@ -263,11 +263,17 @@ impl RawHttpResponse {
     self.headers.get(name)?.to_str().ok()
   }
 
-  /// Parses an integer `Retry-After` response header (in seconds), if present.
+  /// Parses an integer `Retry-After` response header into a [`Duration`], if present.
   #[inline]
-  pub fn retry_after_secs(&self) -> Option<u64> {
+  pub fn retry_after(&self) -> Option<Duration> {
     self
       .header_str(&RETRY_AFTER)
       .and_then(parse_retry_after_secs)
+  }
+
+  /// Parses an integer `Retry-After` response header (in seconds), if present.
+  #[inline]
+  pub fn retry_after_secs(&self) -> Option<u64> {
+    self.retry_after().map(|delay| delay.as_secs())
   }
 }

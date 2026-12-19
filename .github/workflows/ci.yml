@@ -69,7 +69,7 @@ jobs:
         run: |
           cargo hack clippy -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --tests --keep-going -- -D warnings
           cargo clippy -p tidecurl-utils --no-default-features --features alloc,serde,strict-serde,jiff,uri,hex,base64 --tests -- -D warnings
-          cargo hack clippy -p tidecurl-transport --feature-powerset --depth 2 --tests --keep-going -- -D warnings
+          cargo hack clippy -p tidecurl-transport --feature-powerset --depth 2 --exclude-features default --tests --keep-going -- -D warnings
           cargo hack clippy -p tidecurl --feature-powerset --depth 2 --exclude-features default,transport,ureq,reqwest,tungstenite,tokio-tungstenite --tests --keep-going -- -D warnings
           cargo clippy -p tidecurl --no-default-features --features transport --tests -- -D warnings
       - name: cargo clippy --workspace --all-features --all-targets
@@ -104,7 +104,7 @@ jobs:
         run: |
           cargo hack build -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --keep-going
           cargo build -p tidecurl-utils --no-default-features --features alloc,serde,strict-serde,jiff,uri,hex,base64
-          cargo hack build -p tidecurl-transport --feature-powerset --depth 2 --keep-going
+          cargo hack build -p tidecurl-transport --feature-powerset --depth 2 --exclude-features default --keep-going
           cargo hack build -p tidecurl --feature-powerset --depth 2 --exclude-features default,transport,ureq,reqwest,tungstenite,tokio-tungstenite --keep-going
           cargo build -p tidecurl --no-default-features --features transport
           cargo build --workspace --all-features --all-targets
@@ -138,7 +138,7 @@ jobs:
         run: |
           cargo hack test -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --keep-going
           cargo test -p tidecurl-utils --no-default-features --features alloc,serde,strict-serde,jiff,uri,hex,base64
-          cargo hack test -p tidecurl-transport --feature-powerset --depth 2 --keep-going
+          cargo hack test -p tidecurl-transport --feature-powerset --depth 2 --exclude-features default --keep-going
           cargo hack test -p tidecurl --feature-powerset --depth 2 --exclude-features default,transport,ureq,reqwest,tungstenite,tokio-tungstenite --keep-going
           cargo test -p tidecurl --no-default-features --features transport
           cargo test --release --workspace --all-features
