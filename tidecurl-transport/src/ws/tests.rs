@@ -488,6 +488,7 @@ fn tungstenite_connector_control_frames_tls_and_error_paths() {
         other => panic!("unexpected server frame: {other:?}"),
       }
     }
+    ws.flush().unwrap();
     ws.close(None).unwrap();
     while ws.read().is_ok() {}
   });
@@ -626,6 +627,7 @@ async fn tokio_tungstenite_connector_control_frames_timeout_tls_and_error_paths(
         other => panic!("unexpected server frame: {other:?}"),
       }
     }
+    ws.flush().await.unwrap();
     ws.close(None).await.unwrap();
     while let Some(Ok(_)) = ws.next().await {}
   });
@@ -666,9 +668,11 @@ async fn tokio_tungstenite_connector_control_frames_timeout_tls_and_error_paths(
     }
   }
   assert!(saw_close);
-  transport.close().await.unwrap();
-  // Reading after stream termination yields `Ok(Some(WsFrame::Close))`.
+  // Closing while in `ClosedByPeer` surfaces `Protocol(SendAfterClosing)`.
+  assert!(transport.close().await.is_err());
+  // Reading drives the auto-queued Close reply and observes stream termination.
   assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+  // Closing an already-terminated stream succeeds cleanly.
   transport.close().await.unwrap();
   server.await.unwrap();
 
