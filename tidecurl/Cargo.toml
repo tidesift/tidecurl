@@ -20,9 +20,15 @@ jiff = ["tidecurl-utils/jiff"]
 uri = ["tidecurl-utils/uri"]
 hex = ["tidecurl-utils/hex"]
 base64 = ["tidecurl-utils/base64"]
+transport = ["dep:tidecurl-transport"]
+ureq = ["transport", "tidecurl-transport?/ureq"]
+reqwest = ["transport", "tidecurl-transport?/reqwest"]
+tungstenite = ["transport", "tidecurl-transport?/tungstenite"]
+tokio-tungstenite = ["transport", "tidecurl-transport?/tokio-tungstenite"]
 
 [dependencies]
 tidecurl-utils.workspace = true
+tidecurl-transport = { workspace = true, optional = true }
 
 [lints]
 workspace = true

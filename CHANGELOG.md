@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Add `tidecurl-transport` workspace crate with shared transport-agnostic HTTP (`HttpClientOptions`, `RawHttpRequest`, `RawHttpResponse`, `SyncHttpTransport`, `AsyncHttpTransport`) and WebSocket (`WsConnectOptions`, `ReconnectPolicy`, `WsFrame`, `SyncWsTransport`, `SyncWsConnector`, `AsyncWsTransport`, `AsyncWsConnector`) primitives plus feature-gated `ureq`, `reqwest`, `tungstenite`, and `tokio-tungstenite` (`rustls` + `aws-lc-rs` + `webpki-roots`) drivers.
+- Re-export `tidecurl-transport` from the `tidecurl` umbrella crate behind the `transport`, `ureq`, `reqwest`, `tungstenite`, and `tokio-tungstenite` features.
+
 ## 0.0.1 (2026-12-17)
 
 - Initialize the `tidecurl` workspace with `tidecurl-utils` and the `tidecurl` umbrella crate.

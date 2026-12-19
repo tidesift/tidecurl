@@ -59,7 +59,8 @@ jobs:
       - name: Clippy across feature combinations
         run: |
           cargo hack clippy -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --tests --keep-going -- -D warnings
-          cargo hack clippy -p tidecurl --feature-powerset --depth 2 --exclude-features default --tests --keep-going -- -D warnings
+          cargo hack clippy -p tidecurl-transport --feature-powerset --depth 2 --tests --keep-going -- -D warnings
+          cargo hack clippy -p tidecurl --feature-powerset --depth 2 --exclude-features default,transport,ureq,reqwest,tungstenite,tokio-tungstenite --tests --keep-going -- -D warnings
       - name: cargo clippy --workspace --all-features --all-targets
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
@@ -92,7 +93,8 @@ jobs:
       - name: Build across feature combinations
         run: |
           cargo hack build -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --keep-going
-          cargo hack build -p tidecurl --feature-powerset --depth 2 --exclude-features default --keep-going
+          cargo hack build -p tidecurl-transport --feature-powerset --depth 2 --keep-going
+          cargo hack build -p tidecurl --feature-powerset --depth 2 --exclude-features default,transport,ureq,reqwest,tungstenite,tokio-tungstenite --keep-going
           cargo build --workspace --all-features --all-targets
 
   test:
@@ -124,5 +126,6 @@ jobs:
       - name: Test across feature combinations
         run: |
           cargo hack test -p tidecurl-utils --feature-powerset --depth 2 --exclude-features default --keep-going
-          cargo hack test -p tidecurl --feature-powerset --depth 2 --exclude-features default --keep-going
+          cargo hack test -p tidecurl-transport --feature-powerset --depth 2 --keep-going
+          cargo hack test -p tidecurl --feature-powerset --depth 2 --exclude-features default,transport,ureq,reqwest,tungstenite,tokio-tungstenite --keep-going
           cargo test --workspace --all-features

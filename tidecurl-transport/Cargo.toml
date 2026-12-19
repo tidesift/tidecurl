@@ -1,0 +1,50 @@
+[package]
+name = "tidecurl-transport"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/tidecurl-transport"
+description = "Shared HTTP and WebSocket transport adapters (ureq, reqwest, tungstenite, tokio-tungstenite) for the TideSift *curl client family"
+keywords = ["dex", "http", "websocket", "reqwest", "ureq"]
+categories = ["api-bindings", "network-programming", "web-programming::http-client"]
+
+[features]
+default = []
+ureq = ["dep:ureq"]
+reqwest = ["dep:reqwest"]
+tungstenite = ["dep:tungstenite", "dep:rustls", "dep:webpki-roots"]
+tokio-tungstenite = [
+  "dep:tokio",
+  "dep:tokio-tungstenite",
+  "dep:futures-util",
+  "dep:rustls",
+  "dep:webpki-roots",
+]
+
+[dependencies]
+http.workspace = true
+packvec = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+tidecurl-utils = { workspace = true, features = ["std", "uri"] }
+vitrina = { workspace = true, features = ["std"] }
+
+futures-util = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tungstenite = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "time"] }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
