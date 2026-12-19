@@ -2,7 +2,7 @@ use core::time::Duration;
 
 use crate::{
   ClockOffsetTracker, HeartbeatAction, HeartbeatConfig, HeartbeatTracker, HttpMethod,
-  PercentEncodeUnreserved, SequenceGap, SequenceTracker, SlidingWindowConfig,
+  ParseHttpMethodError, PercentEncodeUnreserved, SequenceGap, SequenceTracker, SlidingWindowConfig,
   http::{
     is_success_status, is_unreserved_byte, percent_encode_unreserved_into,
     percent_encoded_unreserved_len, trim_ascii_whitespace, truncate_utf8,
@@ -543,6 +543,769 @@ fn base64_helpers_roundtrip() {
     assert_eq!(
       base64::decode(Base64Alphabet::UrlSafeNoPad, &url).unwrap(),
       input
+    );
+  }
+}
+
+#[test]
+fn http_method_all_variants_and_no_std_helpers() {
+  let cases = [
+    (HttpMethod::Get, "GET", true, true),
+    (HttpMethod::Post, "POST", false, false),
+    (HttpMethod::Put, "PUT", false, true),
+    (HttpMethod::Delete, "DELETE", false, true),
+    (HttpMethod::Patch, "PATCH", false, false),
+    (HttpMethod::Head, "HEAD", true, true),
+    (HttpMethod::Options, "OPTIONS", true, true),
+  ];
+  for (method, expected, safe, idempotent) in cases {
+    assert_eq!(method.as_str(), expected);
+    assert_eq!(std::format!("{method}"), expected);
+    assert_eq!(method.is_safe(), safe);
+    assert_eq!(method.is_idempotent(), idempotent);
+  }
+
+  assert_eq!(
+    std::format!("{ParseHttpMethodError}"),
+    "unsupported HTTP method"
+  );
+  assert_eq!(
+    std::format!("{}", PercentEncodeUnreserved::from_bytes(b"\x00a~\xff")),
+    "%00a~%FF"
+  );
+  assert_eq!(trim_ascii_whitespace(b""), b"");
+  assert_eq!(truncate_utf8("abc", 0), "");
+
+  let mut small = [0u8; 1];
+  let err = percent_encode_unreserved_into(b"a b", &mut small).unwrap_err();
+  assert!(std::format!("{err}").contains("needed 5 bytes"));
+}
+
+#[test]
+fn clock_offset_seeded_and_heartbeat_sequence_additional_paths() {
+  let seeded = ClockOffsetTracker::with_offset_ms(-250);
+  assert_eq!(seeded.offset_ms(), -250);
+  assert_eq!(seeded.adjusted_timestamp_ms(1_000), 750);
+  assert_eq!(ClockOffsetTracker::default(), ClockOffsetTracker::new());
+
+  let default_cfg = HeartbeatConfig::default();
+  assert_eq!(default_cfg, HeartbeatConfig::new());
+  let mut hb = HeartbeatTracker::new(default_cfg, 500);
+  assert_eq!(hb.config(), default_cfg);
+  assert_eq!(hb.last_activity_ms(), 500);
+  hb.on_activity(750);
+  assert_eq!(hb.last_activity_ms(), 750);
+
+  let mut disabled = HeartbeatTracker::new(HeartbeatConfig::new().with_ping_interval_ms(0), 0);
+  assert_eq!(disabled.tick(1_000_000), HeartbeatAction::None);
+
+  let mut seq = SequenceTracker::default();
+  seq.on_snapshot(10);
+  assert_eq!(seq.last(), Some(10));
+  seq.reset();
+  assert_eq!(seq.last(), None);
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn query_builder_body_and_http_status_error_extended() {
+  use crate::{
+    EncodedBody, HttpStatusError, QueryBuilder, Utf8Bytes,
+    http::{CONTENT_TYPE_FORM_URLENCODED, CONTENT_TYPE_TEXT_PLAIN},
+  };
+
+  let mut qb = QueryBuilder::with_capacity(64);
+  assert!(qb.is_empty());
+  assert_eq!(qb.as_str(), "");
+  qb.push_raw_value("sig", "a%2Fb")
+    .push_display("pair", "BTC/USD")
+    .push_bool("post_only", false);
+  assert!(!qb.is_empty());
+  assert_eq!(qb.as_str(), "sig=a%2Fb&pair=BTC%2FUSD&post_only=false");
+  assert_eq!(
+    qb.clone().into_query(),
+    "sig=a%2Fb&pair=BTC%2FUSD&post_only=false"
+  );
+  assert_eq!(
+    qb.finish("/v1/orders?venue=test"),
+    "/v1/orders?venue=test&sig=a%2Fb&pair=BTC%2FUSD&post_only=false"
+  );
+
+  assert_eq!(EncodedBody::default(), EncodedBody::Empty);
+  assert_eq!(EncodedBody::Empty.len(), 0);
+  assert_eq!(EncodedBody::Empty.as_bytes(), b"");
+
+  let text = EncodedBody::Text(std::vec![b'o', b'k']);
+  assert_eq!(text.content_type(), Some(CONTENT_TYPE_TEXT_PLAIN));
+  assert_eq!(text.as_bytes(), b"ok");
+  assert_eq!(text.len(), 2);
+  assert!(!text.is_none());
+
+  let form = EncodedBody::FormUrlEncoded(std::vec![b'a', b'=', b'1']);
+  assert_eq!(form.content_type(), Some(CONTENT_TYPE_FORM_URLENCODED));
+  assert_eq!(form.as_bytes(), b"a=1");
+
+  let direct = HttpStatusError::new(503, Utf8Bytes::copy_from_str("unavailable"));
+  assert_eq!(direct.status(), 503);
+  assert_eq!(direct.body(), "unavailable");
+  assert!(!direct.is_client_error());
+  assert!(direct.is_server_error());
+  assert!(!direct.is_rate_limited());
+  assert!(direct.is_retryable());
+  assert_eq!(std::format!("{direct}"), "HTTP 503: unavailable");
+
+  let lossy = HttpStatusError::from_bytes(502, &[b'o', b'k', 0xff, 0xfe]);
+  assert_eq!(lossy.status(), 502);
+  assert!(lossy.body().starts_with("ok"));
+  assert!(lossy.body().contains('\u{FFFD}'));
+
+  let long = std::vec![b'x'; HttpStatusError::MAX_BODY_PREVIEW_BYTES + 32];
+  let truncated = HttpStatusError::from_bytes(500, &long);
+  assert_eq!(
+    truncated.body().len(),
+    HttpStatusError::MAX_BODY_PREVIEW_BYTES
+  );
+
+  let mut long_bad = std::vec![b'a'; HttpStatusError::MAX_BODY_PREVIEW_BYTES + 16];
+  long_bad[10] = 0xff;
+  let lossy_trunc = HttpStatusError::from_bytes(500, &long_bad);
+  assert!(!lossy_trunc.body().is_empty());
+
+  let bad_req = HttpStatusError::new(400, Utf8Bytes::copy_from_str("bad"));
+  assert!(bad_req.is_client_error());
+  assert!(!bad_req.is_retryable());
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn sliding_window_budget_edge_cases() {
+  use crate::SlidingWindowBudget;
+
+  let cfg = SlidingWindowConfig::new(10, 60_000);
+  let mut budget = SlidingWindowBudget::new(cfg);
+  assert_eq!(budget.config(), cfg);
+  assert_eq!(budget.blocked_until_ms(), None);
+  assert!(budget.can_acquire(1_000, 5));
+  assert!(budget.try_acquire(1_000, 0).is_ok());
+  assert_eq!(budget.used(1_000), 0);
+
+  assert!(budget.try_acquire(1_000, 3).is_ok());
+  assert!(budget.try_acquire(5_000, 4).is_ok());
+  assert!(budget.try_acquire(10_000, 2).is_ok());
+  assert!(!budget.can_acquire(12_000, 6));
+  assert_eq!(
+    budget.retry_after(12_000, 6),
+    Some(Duration::from_millis(53_000))
+  );
+  assert_eq!(
+    budget.retry_after(12_000, 11),
+    Some(Duration::from_millis(60_000))
+  );
+
+  budget.set_max_weight(20);
+  assert_eq!(budget.config().max_weight(), 20);
+  assert!(budget.can_acquire(12_000, 11));
+
+  budget.clear();
+  assert_eq!(budget.used(50_000), 0);
+  budget.set_max_weight(10);
+  assert!(budget.try_acquire(50_000, 4).is_ok());
+  // Server reports more remaining than local tracker: must be a no-op.
+  budget.reconcile_server_remaining(50_000, 8, None);
+  assert_eq!(budget.used(50_000), 4);
+  // Server reports less remaining with an earlier synthetic timestamp: pushed to front.
+  budget.reconcile_server_remaining(50_000, 1, Some(100_000));
+  assert_eq!(budget.used(50_000), 9);
+  assert_eq!(budget.used(100_000), 4);
+
+  budget.block_until_ms(105_000);
+  assert_eq!(budget.blocked_until_ms(), Some(105_000));
+  assert_eq!(
+    budget.retry_after(100_000, 0),
+    Some(Duration::from_millis(5_000))
+  );
+  assert_eq!(
+    budget.retry_after(100_000, 1),
+    Some(Duration::from_millis(5_000))
+  );
+  budget.block_until_ms(103_000);
+  assert_eq!(budget.blocked_until_ms(), Some(105_000));
+  budget.clear();
+  assert_eq!(budget.blocked_until_ms(), None);
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn subscription_set_and_l2_book_extended() {
+  use crate::{L2Book, SubscriptionSet};
+
+  let mut subs: SubscriptionSet<&str> = SubscriptionSet::default();
+  assert!(!subs.is_desired(&"a"));
+  assert!(subs.add_desired("a"));
+  assert!(subs.is_desired(&"a"));
+  assert!(subs.mark_confirmed("a"));
+  assert!(!subs.mark_confirmed("a"));
+  assert_eq!(subs.confirmed(), &["a"]);
+  assert!(subs.mark_unconfirmed(&"a"));
+  assert!(!subs.mark_unconfirmed(&"a"));
+  assert_eq!(subs.remove_desired(&"missing"), None);
+  subs.clear();
+  assert!(subs.desired().is_empty());
+  assert!(subs.confirmed().is_empty());
+
+  let mut book: L2Book<u64, u64> = L2Book::default();
+  assert!(book.is_empty());
+  assert_eq!(book.upsert_bid(100, 5), None);
+  assert_eq!(book.upsert_bid(100, 7), Some(5));
+  assert_eq!(book.upsert_bid(102, 2), None);
+  assert!(!book.is_empty());
+  assert_eq!(book.upsert_ask(105, 4), None);
+  assert_eq!(book.upsert_ask(105, 6), Some(4));
+  assert_eq!(book.upsert_ask(103, 1), None);
+  assert_eq!(book.bids().len(), 2);
+  assert_eq!(book.asks().len(), 2);
+
+  let bids: std::vec::Vec<_> = book.bids_desc().map(|(&p, &s)| (p, s)).collect();
+  assert_eq!(bids, std::vec![(102, 2), (100, 7)]);
+  let asks: std::vec::Vec<_> = book.asks_asc().map(|(&p, &s)| (p, s)).collect();
+  assert_eq!(asks, std::vec![(103, 1), (105, 6)]);
+
+  assert_eq!(book.remove_bid(&102), Some(2));
+  assert_eq!(book.remove_bid(&999), None);
+  assert_eq!(book.remove_ask(&103), Some(1));
+  assert_eq!(book.remove_ask(&999), None);
+  book.apply_deltas([], [(105, 0)], |&sz| sz > 0);
+  assert_eq!(book.ask_levels(), 0);
+  assert!(!book.is_empty());
+  book.clear();
+  assert!(book.is_empty());
+}
+
+#[cfg(feature = "uri")]
+#[test]
+fn uri_endpoint_ref_schemes_and_display() {
+  use crate::{EndpointRef, EndpointScheme, EndpointUrlError};
+
+  let schemes = [
+    (EndpointScheme::Http, "http", false, true, false, 80_u16),
+    (EndpointScheme::Https, "https", true, true, false, 443_u16),
+    (EndpointScheme::Ws, "ws", false, false, true, 80_u16),
+    (EndpointScheme::Wss, "wss", true, false, true, 443_u16),
+  ];
+  for (scheme, s, tls, http_fam, ws_fam, port) in schemes {
+    assert_eq!(scheme.as_str(), s);
+    assert_eq!(std::format!("{scheme}"), s);
+    assert_eq!(scheme.is_tls(), tls);
+    assert_eq!(scheme.is_http_family(), http_fam);
+    assert_eq!(scheme.is_ws_family(), ws_fam);
+    assert_eq!(scheme.default_port(), port);
+  }
+
+  let ep = EndpointRef::parse_ws("wss://stream.example.com:8443/v1/ws?chan=book").unwrap();
+  assert_eq!(ep.as_str(), "wss://stream.example.com:8443/v1/ws?chan=book");
+  assert_eq!(std::format!("{ep}"), ep.as_str());
+  assert_eq!(ep.explicit_port(), Some(8443));
+  let mut origin = std::string::String::new();
+  ep.write_origin_form(&mut origin).unwrap();
+  assert_eq!(origin, "/v1/ws?chan=book");
+
+  let plain_ws = EndpointRef::parse_ws("ws://stream.example.com/feed").unwrap();
+  assert_eq!(plain_ws.explicit_port(), None);
+  assert_eq!(plain_ws.port(), 80);
+  let mut origin_no_query = std::string::String::new();
+  plain_ws.write_origin_form(&mut origin_no_query).unwrap();
+  assert_eq!(origin_no_query, "/feed");
+
+  assert_eq!(
+    EndpointRef::parse_http("ws://host/p"),
+    Err(EndpointUrlError::UnsupportedScheme)
+  );
+  assert_eq!(
+    EndpointRef::parse("http://[::1"),
+    Err(EndpointUrlError::InvalidUri)
+  );
+  assert_eq!(
+    EndpointRef::parse("https:noauthority"),
+    Err(EndpointUrlError::MissingHost)
+  );
+  assert!(!std::format!("{}", EndpointUrlError::InvalidPort).is_empty());
+}
+
+#[cfg(all(feature = "uri", any(feature = "std", feature = "alloc")))]
+#[test]
+fn validated_endpoint_and_percent_decode_extended() {
+  use crate::{
+    ValidatedEndpoint,
+    uri::{PercentDecodeError, percent_decode_bytes, percent_decode_utf8},
+  };
+
+  let parsed = ValidatedEndpoint::parse("  wss://ws.venue.com/v1  ").unwrap();
+  assert_eq!(parsed.as_str(), "wss://ws.venue.com/v1");
+  assert_eq!(std::format!("{parsed}"), "wss://ws.venue.com/v1");
+  assert_eq!(
+    parsed.clone().into_utf8_bytes().as_str(),
+    "wss://ws.venue.com/v1"
+  );
+
+  let ws = ValidatedEndpoint::parse_ws("  ws://127.0.0.1:9000/ws  ").unwrap();
+  assert_eq!(ws.as_str(), "ws://127.0.0.1:9000/ws");
+
+  let base = ValidatedEndpoint::parse_http_base("https://api.venue.com/v1///").unwrap();
+  assert_eq!(base.as_str(), "https://api.venue.com/v1");
+  assert_eq!(
+    base.join_path_and_query("").as_str(),
+    "https://api.venue.com/v1"
+  );
+  assert_eq!(
+    base.join_path_and_query("?limit=10").as_str(),
+    "https://api.venue.com/v1?limit=10"
+  );
+
+  let raw = percent_decode_bytes("a%20b%FF").unwrap();
+  assert_eq!(raw.as_ref(), b"a b\xff");
+  assert_eq!(
+    percent_decode_bytes("bad%2"),
+    Err(PercentDecodeError::InvalidEncoding)
+  );
+  assert_eq!(
+    percent_decode_utf8("%FF"),
+    Err(PercentDecodeError::InvalidUtf8)
+  );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn stack_str_default_and_display_fallback() {
+  use crate::serde_ext::{StackStr, serialize_display_str};
+
+  let def = StackStr::<8>::default();
+  assert!(def.is_empty());
+  assert_eq!(def.len(), 0);
+  assert_eq!(def.as_str(), "");
+
+  struct TinyDisplay<'a>(&'a str);
+  impl serde::Serialize for TinyDisplay<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      serialize_display_str::<4, _, _>(&self.0, serializer)
+    }
+  }
+  assert_eq!(
+    serde_json::to_string(&TinyDisplay("123456789")).unwrap(),
+    "\"123456789\""
+  );
+
+  assert_eq!(
+    serde_json::to_string(&HttpMethod::Patch).unwrap(),
+    "\"PATCH\""
+  );
+  assert_eq!(
+    serde_json::from_str::<HttpMethod>("\"OPTIONS\"").unwrap(),
+    HttpMethod::Options
+  );
+}
+
+#[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
+#[test]
+fn serde_ext_visitors_buffered_value_and_json_error() {
+  use serde::{
+    Deserialize as _,
+    de::{IntoDeserializer as _, value::Error as DeValueError},
+  };
+
+  use crate::{
+    JsonCodec as _, JsonError, SerdeJson,
+    serde_ext::{BufferedDeserializer, BufferedValue, i64_as_str, u64_as_str, u128_str_or_num},
+  };
+
+  let custom_err = JsonError::new("custom failure");
+  assert_eq!(custom_err.message(), "custom failure");
+  assert_eq!(std::format!("{custom_err}"), "custom failure");
+  let decode_err = SerdeJson.decode_slice::<u64>(b"bad").unwrap_err();
+  assert!(!decode_err.message().is_empty());
+
+  #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+  struct WrapU64(#[serde(with = "u64_as_str")] u64);
+
+  #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+  struct WrapI64(#[serde(with = "i64_as_str")] i64);
+
+  #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+  struct WrapU128(#[serde(with = "u128_str_or_num")] u128);
+
+  assert_eq!(serde_json::from_str::<WrapU64>("\"7\"").unwrap().0, 7);
+  assert!(serde_json::from_str::<WrapU64>("\"not-a-u64\"").is_err());
+  assert!(serde_json::from_str::<WrapU64>("true").is_err());
+  assert_eq!(serde_json::from_str::<WrapI64>("\"-7\"").unwrap().0, -7);
+  assert!(serde_json::from_str::<WrapI64>("\"not-an-i64\"").is_err());
+  assert!(serde_json::from_str::<WrapI64>("true").is_err());
+  #[cfg(not(feature = "strict-serde"))]
+  {
+    assert_eq!(serde_json::from_str::<WrapI64>("42").unwrap().0, 42);
+    assert_eq!(serde_json::from_str::<WrapI64>("-7").unwrap().0, -7);
+    assert!(serde_json::from_str::<WrapI64>("18446744073709551615").is_err());
+  }
+
+  assert_eq!(serde_json::from_str::<WrapU128>("123").unwrap().0, 123);
+  assert!(serde_json::from_str::<WrapU128>("-5").is_err());
+  assert!(serde_json::from_str::<WrapU128>("\"not-a-u128\"").is_err());
+  assert!(serde_json::from_str::<WrapU128>("true").is_err());
+  assert_eq!(
+    BufferedValue::I64(42)
+      .deserialize_into::<WrapU128, DeValueError>()
+      .unwrap()
+      .0,
+    42
+  );
+  assert_eq!(
+    BufferedValue::U128(u128::MAX)
+      .deserialize_into::<WrapU128, DeValueError>()
+      .unwrap()
+      .0,
+    u128::MAX
+  );
+
+  // Roundtrip every BufferedValue variant through IntoDeserializer + BufferedDeserializer.
+  let all_variants = [
+    BufferedValue::Null,
+    BufferedValue::Bool(true),
+    BufferedValue::I64(-42),
+    BufferedValue::U64(42),
+    BufferedValue::I128(-1_000_000_000_000_000_000_000_i128),
+    BufferedValue::U128(1_000_000_000_000_000_000_000_u128),
+    BufferedValue::F64(1.25),
+    BufferedValue::Char('z'),
+    BufferedValue::Str(std::string::String::from("owned")),
+    BufferedValue::Bytes(std::vec![1, 2, 3]),
+    BufferedValue::Seq(std::vec![BufferedValue::U64(1), BufferedValue::Bool(false)]),
+    BufferedValue::Map(std::vec![(
+      BufferedValue::Str(std::string::String::from("k")),
+      BufferedValue::I64(-1),
+    )]),
+  ];
+  for val in all_variants {
+    let de: BufferedDeserializer<DeValueError> = val.clone().into_deserializer();
+    let roundtripped = BufferedValue::deserialize(de).unwrap();
+    assert_eq!(roundtripped, val);
+  }
+
+  // Exercise serde_json deserialization into BufferedValue (including null, floats, escaped strings,
+  // arrays, and objects).
+  let json_val: BufferedValue = serde_json::from_str(
+    r#"{"a":null,"b":true,"c":-1,"d":2,"e":1.5,"f":"plain","g":"esc\naped","h":[1,"x"]}"#,
+  )
+  .unwrap();
+  assert!(matches!(json_val, BufferedValue::Map(_)));
+
+  // Drive BufferedValueVisitor methods that serde_json does not emit directly.
+  enum DirectDriver {
+    Invalid,
+    Bytes,
+    None,
+    SomeU64(u64),
+    NewtypeBool(bool),
+  }
+  impl<'de> serde::Deserializer<'de> for DirectDriver {
+    type Error = DeValueError;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+      self,
+      visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+      match self {
+        Self::Invalid => Err(serde::de::Error::invalid_type(
+          serde::de::Unexpected::Other("unsupported"),
+          &visitor,
+        )),
+        Self::Bytes => visitor.visit_bytes(&[0xaa, 0xbb]),
+        Self::None => visitor.visit_none(),
+        Self::SomeU64(v) => visitor.visit_some(BufferedDeserializer::<Self::Error>::new(
+          BufferedValue::U64(v),
+        )),
+        Self::NewtypeBool(b) => visitor.visit_newtype_struct(
+          BufferedDeserializer::<Self::Error>::new(BufferedValue::Bool(b)),
+        ),
+      }
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+      bytes byte_buf option unit unit_struct newtype_struct seq tuple
+      tuple_struct map struct enum identifier ignored_any
+    }
+  }
+
+  assert!(BufferedValue::deserialize(DirectDriver::Invalid).is_err());
+  assert_eq!(
+    BufferedValue::deserialize(DirectDriver::Bytes).unwrap(),
+    BufferedValue::Bytes(std::vec![0xaa, 0xbb])
+  );
+  assert_eq!(
+    BufferedValue::deserialize(DirectDriver::None).unwrap(),
+    BufferedValue::Null
+  );
+  assert_eq!(
+    BufferedValue::deserialize(DirectDriver::SomeU64(7)).unwrap(),
+    BufferedValue::U64(7)
+  );
+  assert_eq!(
+    BufferedValue::deserialize(DirectDriver::NewtypeBool(true)).unwrap(),
+    BufferedValue::Bool(true)
+  );
+
+  // Exercise deserialize_option, deserialize_newtype_struct, deserialize_enum, and
+  // deserialize_ignored_any on BufferedDeserializer.
+  assert_eq!(
+    BufferedValue::Null
+      .deserialize_into::<Option<u64>, DeValueError>()
+      .unwrap(),
+    None
+  );
+  assert_eq!(
+    BufferedValue::U64(9)
+      .deserialize_into::<Option<u64>, DeValueError>()
+      .unwrap(),
+    Some(9)
+  );
+
+  #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+  struct Newtype(u64);
+  assert_eq!(
+    BufferedValue::U64(11)
+      .deserialize_into::<Newtype, DeValueError>()
+      .unwrap(),
+    Newtype(11)
+  );
+
+  #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+  enum Tagged {
+    Unit,
+    Num(u64),
+  }
+  assert_eq!(
+    BufferedValue::Str(std::string::String::from("Unit"))
+      .deserialize_into::<Tagged, DeValueError>()
+      .unwrap(),
+    Tagged::Unit
+  );
+  assert_eq!(
+    BufferedValue::Map(std::vec![(
+      BufferedValue::Str(std::string::String::from("Num")),
+      BufferedValue::U64(5),
+    )])
+    .deserialize_into::<Tagged, DeValueError>()
+    .unwrap(),
+    Tagged::Num(5)
+  );
+  assert!(
+    BufferedValue::U64(5)
+      .deserialize_into::<Tagged, DeValueError>()
+      .is_err()
+  );
+
+  #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+  struct KeepOnlyA {
+    a: u64,
+  }
+  assert_eq!(
+    BufferedValue::Map(std::vec![
+      (
+        BufferedValue::Str(std::string::String::from("a")),
+        BufferedValue::U64(1),
+      ),
+      (
+        BufferedValue::Str(std::string::String::from("extra")),
+        BufferedValue::Seq(std::vec![BufferedValue::Null]),
+      ),
+    ])
+    .deserialize_into::<KeepOnlyA, DeValueError>()
+    .unwrap(),
+    KeepOnlyA { a: 1 }
+  );
+}
+
+#[cfg(all(
+  feature = "serde",
+  feature = "jiff",
+  any(feature = "std", feature = "alloc")
+))]
+#[test]
+fn jiff_timestamp_serde_none_and_error_paths() {
+  use crate::serde_ext::jiff_serde::{
+    optional_timestamp_millis, optional_timestamp_seconds, optional_utc_timestamp,
+    timestamp_millis, timestamp_seconds,
+  };
+  use jiff::Timestamp;
+
+  #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  struct Times {
+    #[serde(with = "timestamp_seconds")]
+    s: Timestamp,
+    #[serde(with = "optional_timestamp_seconds")]
+    opt_s: Option<Timestamp>,
+    #[serde(with = "timestamp_millis")]
+    ms: Timestamp,
+    #[serde(with = "optional_timestamp_millis")]
+    opt_ms: Option<Timestamp>,
+    #[serde(with = "optional_utc_timestamp")]
+    utc: Option<Timestamp>,
+  }
+
+  let ts = Timestamp::from_second(1_700_000_000).unwrap();
+  let ms = Timestamp::from_millisecond(1_700_000_000_456).unwrap();
+  let val = Times {
+    s: ts,
+    opt_s: None,
+    ms,
+    opt_ms: Some(ms),
+    utc: None,
+  };
+  let json = serde_json::to_string(&val).unwrap();
+  let back: Times = serde_json::from_str(&json).unwrap();
+  assert_eq!(back, val);
+
+  assert!(
+    serde_json::from_str::<Times>(
+      r#"{"s":9223372036854775807,"opt_s":null,"ms":0,"opt_ms":null,"utc":null}"#
+    )
+    .is_err()
+  );
+  assert!(
+    serde_json::from_str::<Times>(
+      r#"{"s":0,"opt_s":9223372036854775807,"ms":0,"opt_ms":null,"utc":null}"#
+    )
+    .is_err()
+  );
+  assert!(
+    serde_json::from_str::<Times>(
+      r#"{"s":0,"opt_s":null,"ms":9223372036854775807,"opt_ms":null,"utc":null}"#
+    )
+    .is_err()
+  );
+  assert!(
+    serde_json::from_str::<Times>(
+      r#"{"s":0,"opt_s":null,"ms":0,"opt_ms":9223372036854775807,"utc":null}"#
+    )
+    .is_err()
+  );
+  assert!(
+    serde_json::from_str::<Times>(
+      r#"{"s":0,"opt_s":null,"ms":0,"opt_ms":null,"utc":"not-a-date"}"#
+    )
+    .is_err()
+  );
+}
+
+#[cfg(feature = "hex")]
+#[test]
+fn hex_helpers_slice_and_error_paths() {
+  use crate::hex::{self, HexError};
+
+  let raw = [0xde, 0xad, 0xbe, 0xef];
+  let mut buf = [0u8; 8];
+  hex::encode_to_slice(raw, &mut buf).unwrap();
+  assert_eq!(&buf, b"deadbeef");
+  assert_eq!(
+    hex::encode_to_slice(raw, &mut [0u8; 4]),
+    Err(HexError::InvalidLength)
+  );
+
+  hex::encode_to_slice_upper(raw, &mut buf).unwrap();
+  assert_eq!(&buf, b"DEADBEEF");
+  assert_eq!(
+    hex::encode_to_slice_upper(raw, &mut [0u8; 4]),
+    Err(HexError::InvalidLength)
+  );
+
+  let mut out = [0u8; 4];
+  hex::decode_to_slice("0xdeadbeef", &mut out).unwrap();
+  assert_eq!(out, raw);
+  assert_eq!(
+    hex::decode_to_slice("zz", &mut [0u8; 1]),
+    Err(HexError::InvalidChar { ch: 'z', index: 0 })
+  );
+
+  assert_eq!(hex::check("abc"), Err(HexError::OddLength));
+  assert_eq!(
+    hex::check("zz"),
+    Err(HexError::InvalidChar { ch: 'z', index: 0 })
+  );
+  assert!(!hex::check_raw("0xdead"));
+
+  assert_eq!(
+    hex::const_decode_to_array::<1>(b"zz"),
+    Err(HexError::InvalidChar { ch: 'z', index: 0 })
+  );
+  assert_eq!(
+    hex::const_decode_to_array::<2>(b"abc"),
+    Err(HexError::OddLength)
+  );
+  assert_eq!(
+    hex::const_decode_to_array::<4>(b"dead"),
+    Err(HexError::InvalidLength)
+  );
+  assert!(!std::format!("{}", HexError::OddLength).is_empty());
+}
+
+#[cfg(feature = "base64")]
+#[test]
+fn base64_helpers_all_alphabets_and_errors() {
+  use crate::base64::{self, Base64Alphabet, Base64Error};
+
+  assert_eq!(Base64Alphabet::default(), Base64Alphabet::Standard);
+
+  let input = b"\xfb\xff\xfehello";
+  let alphabets = [
+    Base64Alphabet::Standard,
+    Base64Alphabet::StandardNoPad,
+    Base64Alphabet::UrlSafe,
+    Base64Alphabet::UrlSafeNoPad,
+  ];
+  for alphabet in alphabets {
+    let needed = base64::encoded_len(alphabet, input.len()).unwrap();
+    let mut enc_buf = [0u8; 32];
+    let slice = base64::encode_to_slice(alphabet, input, &mut enc_buf).unwrap();
+    assert_eq!(slice.len(), needed);
+    assert!(base64::check(alphabet, slice).is_ok());
+    assert_eq!(base64::decoded_len(alphabet, slice).unwrap(), input.len());
+
+    let mut dec_buf = [0u8; 32];
+    let decoded = base64::decode_to_slice(alphabet, slice, &mut dec_buf).unwrap();
+    assert_eq!(decoded, input);
+
+    let mut tiny = [0u8; 2];
+    assert!(matches!(
+      base64::encode_to_str(alphabet, input, &mut tiny),
+      Err(Base64Error::BufferTooSmall { .. })
+    ));
+    assert!(matches!(
+      base64::decode_to_slice(alphabet, slice, &mut tiny),
+      Err(Base64Error::BufferTooSmall { .. })
+    ));
+  }
+
+  assert_eq!(
+    base64::encoded_len(Base64Alphabet::Standard, usize::MAX),
+    None
+  );
+  assert_eq!(
+    base64::check(Base64Alphabet::Standard, b"!!!!"),
+    Err(Base64Error::InvalidEncoding)
+  );
+  assert_eq!(
+    base64::decoded_len(Base64Alphabet::Standard, b"a"),
+    Err(Base64Error::InvalidEncoding)
+  );
+  assert_eq!(
+    base64::decode_to_slice(Base64Alphabet::Standard, b"!!!!", &mut [0u8; 8]),
+    Err(Base64Error::InvalidEncoding)
+  );
+  assert!(!std::format!("{}", Base64Error::InvalidEncoding).is_empty());
+
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  {
+    assert_eq!(
+      base64::decode(Base64Alphabet::Standard, "!!!!"),
+      Err(Base64Error::InvalidEncoding)
     );
   }
 }

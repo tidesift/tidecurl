@@ -280,3 +280,367 @@ async fn reqwest_transport_handles_get_post_headers_and_non_2xx_statuses() {
   assert_eq!(get_resp.body(), br#"{"pong":1}"#);
   assert!(get_raw.starts_with("GET /v1/ping HTTP/1.1\r\n"));
 }
+
+#[test]
+fn http_method_conversion_and_raw_message_accessors() {
+  use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+  use ::http::Method;
+  use tidecurl_utils::http::{CONTENT_TYPE_FORM_URLENCODED, CONTENT_TYPE_TEXT_PLAIN};
+
+  assert_eq!(to_http_method(HttpMethod::Get), Method::GET);
+  assert_eq!(to_http_method(HttpMethod::Post), Method::POST);
+  assert_eq!(to_http_method(HttpMethod::Put), Method::PUT);
+  assert_eq!(to_http_method(HttpMethod::Delete), Method::DELETE);
+  assert_eq!(to_http_method(HttpMethod::Patch), Method::PATCH);
+  assert_eq!(to_http_method(HttpMethod::Head), Method::HEAD);
+  assert_eq!(to_http_method(HttpMethod::Options), Method::OPTIONS);
+
+  let mut extra = HeaderMap::new();
+  extra.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("v1"),
+  );
+  extra.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("v2"),
+  );
+  extra.insert(
+    HeaderName::from_static("x-replace"),
+    HeaderValue::from_static("new"),
+  );
+
+  let mut put_req = RawHttpRequest::put(
+    "https://example.invalid/v1/put",
+    EncodedBody::Text(b"hello".to_vec()),
+  )
+  .with_header(
+    HeaderName::from_static("x-replace"),
+    HeaderValue::from_static("old"),
+  )
+  .with_headers(extra);
+  assert_eq!(put_req.method(), HttpMethod::Put);
+  assert_eq!(put_req.url(), "https://example.invalid/v1/put");
+  assert_eq!(put_req.body(), &EncodedBody::Text(b"hello".to_vec()));
+  assert_eq!(put_req.content_type(), Some(CONTENT_TYPE_TEXT_PLAIN));
+  assert_eq!(put_req.headers().get("x-replace").unwrap(), "new");
+  let multi: Vec<&str> = put_req
+    .headers()
+    .get_all("x-multi")
+    .iter()
+    .map(|v| v.to_str().unwrap())
+    .collect();
+  assert_eq!(multi, vec!["v1", "v2"]);
+
+  put_req.headers_mut().insert(
+    HeaderName::from_static("x-mut"),
+    HeaderValue::from_static("added"),
+  );
+  assert_eq!(put_req.headers().get("x-mut").unwrap(), "added");
+
+  let del_req = RawHttpRequest::delete("https://example.invalid/v1/item/1");
+  assert_eq!(del_req.method(), HttpMethod::Delete);
+  assert_eq!(del_req.body(), &EncodedBody::Empty);
+
+  let patch_req = RawHttpRequest::patch(
+    "https://example.invalid/v1/item/1",
+    EncodedBody::FormUrlEncoded(b"a=1".to_vec()),
+  );
+  assert_eq!(patch_req.method(), HttpMethod::Patch);
+  assert_eq!(patch_req.content_type(), Some(CONTENT_TYPE_FORM_URLENCODED));
+
+  assert!(
+    RawHttpRequest::get("https://example.invalid")
+      .try_with_header("bad header", "val")
+      .unwrap_err()
+      .is_invalid_header_name()
+  );
+  assert!(
+    RawHttpRequest::get("https://example.invalid")
+      .try_with_header("x-ok", "bad\r\nval")
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+  assert!(
+    RawHttpRequest::get("https://example.invalid")
+      .try_with_sensitive_header("bad header", "secret")
+      .unwrap_err()
+      .is_invalid_header_name()
+  );
+  assert!(
+    RawHttpRequest::get("https://example.invalid")
+      .try_with_sensitive_header("x-secret", "bad\r\nsecret")
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+
+  let mut resp_headers = HeaderMap::new();
+  resp_headers.insert(
+    HeaderName::from_static("x-bin"),
+    HeaderValue::from_bytes(&[0xff]).unwrap(),
+  );
+  let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443);
+  let resp = RawHttpResponse::new(
+    StatusCode::CREATED,
+    Version::HTTP_2,
+    resp_headers,
+    b"ok".to_vec(),
+  )
+  .with_remote_addr(Some(peer));
+
+  assert_eq!(resp.status(), StatusCode::CREATED);
+  assert_eq!(resp.status_code(), 201);
+  assert_eq!(resp.version(), Version::HTTP_2);
+  assert_eq!(resp.headers().len(), 1);
+  assert_eq!(resp.remote_addr(), Some(peer));
+  assert_eq!(resp.header_str(&HeaderName::from_static("x-bin")), None);
+  assert_eq!(resp.retry_after(), None);
+  assert_eq!(resp.retry_after_secs(), None);
+}
+
+#[test]
+fn http_options_builders_accessors_redaction_and_defaults() {
+  assert_eq!(TimeoutField::Request.as_str(), "timeout");
+  assert_eq!(TimeoutField::Connect.as_str(), "connectTimeout");
+  assert_eq!(format!("{}", TimeoutField::Request), "timeout");
+  assert_eq!(format!("{}", TimeoutField::Connect), "connectTimeout");
+
+  let mut opts = HttpClientOptions::new()
+    .with_timeout(Duration::from_secs(10))
+    .with_connect_timeout(Duration::from_secs(3))
+    .with_user_agent("ua/1.0")
+    .with_header(
+      HeaderName::from_static("x-keep"),
+      HeaderValue::from_static("initial"),
+    );
+
+  assert_eq!(opts.timeout(), Some(Duration::from_secs(10)));
+  assert_eq!(opts.connect_timeout(), Some(Duration::from_secs(3)));
+  assert_eq!(opts.user_agent(), Some("ua/1.0"));
+  assert_eq!(opts.default_headers().get("x-keep").unwrap(), "initial");
+
+  opts.default_headers_mut().insert(
+    HeaderName::from_static("x-mut"),
+    HeaderValue::from_static("val"),
+  );
+  assert_eq!(opts.default_headers().get("x-mut").unwrap(), "val");
+
+  let mut merged = HeaderMap::new();
+  merged.insert(
+    HeaderName::from_static("x-keep"),
+    HeaderValue::from_static("replaced"),
+  );
+  merged.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("a"),
+  );
+  merged.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("b"),
+  );
+
+  let opts = opts
+    .with_headers(merged)
+    .try_with_sensitive_header("x-api-key", "very-secret-http-key")
+    .unwrap()
+    .without_timeout()
+    .without_connect_timeout()
+    .without_user_agent();
+
+  assert_eq!(opts.timeout(), None);
+  assert_eq!(opts.connect_timeout(), None);
+  assert_eq!(opts.user_agent(), None);
+  assert_eq!(opts.default_headers().get("x-keep").unwrap(), "replaced");
+  assert!(
+    opts
+      .default_headers()
+      .get("x-api-key")
+      .unwrap()
+      .is_sensitive()
+  );
+  assert!(!format!("{opts:?}").contains("very-secret-http-key"));
+
+  assert!(
+    HttpClientOptions::new()
+      .try_with_header("bad name", "v")
+      .unwrap_err()
+      .is_invalid_header_name()
+  );
+  assert!(
+    HttpClientOptions::new()
+      .try_with_header("x-k", "bad\r\nv")
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+  assert!(
+    HttpClientOptions::new()
+      .try_with_sensitive_header("bad name", "v")
+      .unwrap_err()
+      .is_invalid_header_name()
+  );
+  assert!(
+    HttpClientOptions::new()
+      .try_with_sensitive_header("x-k", "bad\r\nv")
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+  assert!(
+    HttpClientOptions::new()
+      .try_with_bearer_token("bad\r\ntoken")
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+
+  let resolved = opts.resolve().unwrap();
+  assert_eq!(resolved.user_agent(), None);
+  assert_eq!(resolved.timeout(), None);
+  assert_eq!(resolved.connect_timeout(), None);
+
+  let mut target = HeaderMap::new();
+  target.insert(
+    HeaderName::from_static("x-keep"),
+    HeaderValue::from_static("request-wins"),
+  );
+  resolved.apply_default_headers(&mut target);
+  assert_eq!(target.get("x-keep").unwrap(), "request-wins");
+  assert_eq!(target.get("x-mut").unwrap(), "val");
+  let multi: Vec<&str> = target
+    .get_all("x-multi")
+    .iter()
+    .map(|v| v.to_str().unwrap())
+    .collect();
+  assert_eq!(multi, vec!["a", "b"]);
+}
+
+#[cfg(feature = "ureq")]
+#[test]
+fn ureq_transport_constructors_accessors_and_edge_cases() {
+  use ::http::header::USER_AGENT;
+
+  let default_transport = UreqTransport::default();
+  assert!(default_transport.default_headers().is_none());
+  let _ = default_transport.agent();
+
+  let custom_agent_transport = UreqTransport::with_agent(ureq::Agent::new_with_defaults());
+  assert!(custom_agent_transport.default_headers().is_none());
+
+  let bad_opts = HttpClientOptions::new().with_timeout(Duration::ZERO);
+  assert!(UreqTransport::from_options(&bad_opts).is_err());
+  assert!(
+    UreqTransport::from_options_with_agent(ureq::Agent::new_with_defaults(), &bad_opts).is_err()
+  );
+
+  // Explicit user-agent default header must not be overwritten by `with_user_agent`.
+  let opts = HttpClientOptions::new()
+    .with_connect_timeout(Duration::from_secs(3))
+    .with_user_agent("fallback-ua")
+    .try_with_header("user-agent", "explicit-ua")
+    .unwrap();
+  let with_agent =
+    UreqTransport::from_options_with_agent(ureq::Agent::new_with_defaults(), &opts).unwrap();
+  assert_eq!(
+    with_agent
+      .default_headers()
+      .unwrap()
+      .get(USER_AGENT)
+      .unwrap(),
+    "explicit-ua"
+  );
+
+  // Minimal options with no user-agent or headers yield `default_headers() == None`.
+  let bare = UreqTransport::from_options(&HttpClientOptions::new()).unwrap();
+  assert!(bare.default_headers().is_none());
+
+  // Invalid URI returns an HTTP error without panicking.
+  assert!(
+    default_transport
+      .send(RawHttpRequest::get("http://bad host/"))
+      .is_err()
+  );
+
+  // Explicit per-request Content-Type overrides implicit EncodedBody content type.
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  let req = RawHttpRequest::put(
+    format!("http://{addr}/v1/raw"),
+    EncodedBody::Text(b"hello".to_vec()),
+  )
+  .try_with_header("content-type", "application/custom")
+  .unwrap();
+  let resp = default_transport.send(req).unwrap();
+  let raw = server.join().unwrap();
+  assert_eq!(resp.status_code(), 200);
+  assert!(
+    raw
+      .to_ascii_lowercase()
+      .contains("content-type: application/custom")
+  );
+  assert!(raw.ends_with("hello"));
+}
+
+#[cfg(feature = "reqwest")]
+#[tokio::test]
+async fn reqwest_transport_constructors_accessors_and_edge_cases() {
+  use ::http::header::USER_AGENT;
+
+  let default_transport = ReqwestTransport::default();
+  assert!(default_transport.default_headers().is_none());
+  let _ = default_transport.client();
+
+  let custom_client_transport = ReqwestTransport::with_client(reqwest::Client::new());
+  assert!(custom_client_transport.default_headers().is_none());
+
+  let bad_opts = HttpClientOptions::new().with_timeout(Duration::ZERO);
+  assert!(ReqwestTransport::from_options(&bad_opts).is_err());
+  assert!(ReqwestTransport::from_options_with_client(reqwest::Client::new(), &bad_opts).is_err());
+
+  let opts = HttpClientOptions::new()
+    .with_connect_timeout(Duration::from_secs(3))
+    .with_user_agent("fallback-ua")
+    .try_with_header("user-agent", "explicit-ua")
+    .unwrap();
+  let with_client =
+    ReqwestTransport::from_options_with_client(reqwest::Client::new(), &opts).unwrap();
+  assert_eq!(
+    with_client
+      .default_headers()
+      .unwrap()
+      .get(USER_AGENT)
+      .unwrap(),
+    "explicit-ua"
+  );
+
+  let bare = ReqwestTransport::from_options(
+    &HttpClientOptions::new().with_connect_timeout(Duration::from_secs(3)),
+  )
+  .unwrap();
+  assert!(bare.default_headers().is_none());
+
+  // Send a headerless GET with `default_headers == None` so both `default_headers` and
+  // `headers.is_empty()` false branches are exercised.
+  let (get_addr, get_server) = spawn_single_response_http_server("200 OK", "", "ok");
+  let get_resp = default_transport
+    .send(RawHttpRequest::get(format!("http://{get_addr}/v1/bare")))
+    .await
+    .unwrap();
+  let _ = get_server.join().unwrap();
+  assert_eq!(get_resp.status_code(), 200);
+  assert_eq!(get_resp.body(), b"ok");
+
+  // Send non-JSON body with explicit Content-Type override.
+  let (put_addr, put_server) = spawn_single_response_http_server("200 OK", "", "done");
+  let put_req = RawHttpRequest::patch(
+    format!("http://{put_addr}/v1/form"),
+    EncodedBody::FormUrlEncoded(b"k=v".to_vec()),
+  )
+  .try_with_header("content-type", "application/custom")
+  .unwrap();
+  let put_resp = bare.send(put_req).await.unwrap();
+  let raw = put_server.join().unwrap();
+  assert_eq!(put_resp.status_code(), 200);
+  assert!(
+    raw
+      .to_ascii_lowercase()
+      .contains("content-type: application/custom")
+  );
+  assert!(raw.ends_with("k=v"));
+}
