@@ -266,3 +266,474 @@ async fn tokio_tungstenite_connector_roundtrips_frames_and_headers() {
   transport.close().await.unwrap();
   server.await.unwrap();
 }
+
+#[test]
+fn ws_options_full_builders_accessors_and_errors() {
+  use ::http::{HeaderMap, HeaderName, HeaderValue};
+  use tidecurl_utils::ValidatedEndpoint;
+
+  assert_eq!(WsTimeoutField::Connect.as_str(), "connectTimeout");
+  assert_eq!(WsTimeoutField::Read.as_str(), "readTimeout");
+  assert_eq!(format!("{}", WsTimeoutField::Connect), "connectTimeout");
+  assert_eq!(format!("{}", WsTimeoutField::Read), "readTimeout");
+
+  let bounds = ReconnectBoundsError::new(Duration::from_secs(5), Duration::from_secs(1));
+  assert_eq!(bounds.initial(), Duration::from_secs(5));
+  assert_eq!(bounds.max(), Duration::from_secs(1));
+  assert!(format!("{bounds}").contains("maxDelay"));
+
+  assert_eq!(ReconnectPolicy::default(), ReconnectPolicy::disabled());
+  let exp = ReconnectPolicy::default_exponential();
+  assert_eq!(exp.initial_delay(), Some(DEFAULT_RECONNECT_INITIAL_DELAY));
+  assert_eq!(exp.max_delay(), Some(DEFAULT_RECONNECT_MAX_DELAY));
+  assert_eq!(exp.max_attempts(), None);
+
+  let ep = ValidatedEndpoint::parse_ws("wss://initial.example.invalid/ws").unwrap();
+  let mut opts = WsConnectOptions::from_endpoint(ep)
+    .with_url("ws://127.0.0.1:9001/ws")
+    .with_connect_timeout(Duration::from_secs(4))
+    .with_read_timeout(Duration::from_secs(2))
+    .with_user_agent("ws-ua/1.0")
+    .with_reconnect_policy(exp)
+    .with_event_buffer(512)
+    .with_header(
+      HeaderName::from_static("x-keep"),
+      HeaderValue::from_static("old"),
+    );
+
+  assert_eq!(opts.url(), "ws://127.0.0.1:9001/ws");
+  assert_eq!(opts.connect_timeout(), Some(Duration::from_secs(4)));
+  assert_eq!(opts.read_timeout(), Some(Duration::from_secs(2)));
+  assert_eq!(opts.user_agent(), Some("ws-ua/1.0"));
+  assert_eq!(opts.reconnect_policy(), exp);
+  assert_eq!(opts.event_buffer(), 512);
+  assert_eq!(opts.default_headers().get("x-keep").unwrap(), "old");
+
+  opts.default_headers_mut().insert(
+    HeaderName::from_static("x-mut"),
+    HeaderValue::from_static("added"),
+  );
+  assert_eq!(opts.default_headers().get("x-mut").unwrap(), "added");
+
+  let mut merged = HeaderMap::new();
+  merged.insert(
+    HeaderName::from_static("x-keep"),
+    HeaderValue::from_static("new"),
+  );
+  merged.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("m1"),
+  );
+  merged.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("m2"),
+  );
+
+  let opts = opts.with_headers(merged);
+  assert_eq!(opts.default_headers().get("x-keep").unwrap(), "new");
+
+  let resolved = opts.resolve().unwrap();
+  assert_eq!(resolved.ws_url(), "ws://127.0.0.1:9001/ws");
+  assert_eq!(resolved.endpoint().as_str(), "ws://127.0.0.1:9001/ws");
+  assert_eq!(resolved.default_headers().get("x-mut").unwrap(), "added");
+  assert_eq!(resolved.connect_timeout(), Some(Duration::from_secs(4)));
+  assert_eq!(resolved.read_timeout(), Some(Duration::from_secs(2)));
+  assert_eq!(resolved.user_agent(), Some("ws-ua/1.0"));
+  assert_eq!(resolved.reconnect_policy(), exp);
+  assert_eq!(resolved.event_buffer(), 512);
+
+  let cleared = WsConnectOptions::new("ws://127.0.0.1:9001/ws")
+    .without_connect_timeout()
+    .without_read_timeout()
+    .with_user_agent("tmp")
+    .without_user_agent();
+  assert_eq!(cleared.connect_timeout(), None);
+  assert_eq!(cleared.read_timeout(), None);
+  assert_eq!(cleared.user_agent(), None);
+  let cleared_resolved = cleared.resolve().unwrap();
+  assert_eq!(cleared_resolved.user_agent(), None);
+  assert!(cleared_resolved.build_handshake_headers().is_empty());
+
+  assert!(
+    WsConnectOptions::new("wss://example.invalid/ws")
+      .try_with_header("bad name", "v")
+      .unwrap_err()
+      .is_invalid_header_name()
+  );
+  assert!(
+    WsConnectOptions::new("wss://example.invalid/ws")
+      .try_with_header("x-k", "bad\r\nv")
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+  assert!(
+    WsConnectOptions::new("wss://example.invalid/ws")
+      .try_with_sensitive_header("bad name", "v")
+      .unwrap_err()
+      .is_invalid_header_name()
+  );
+  assert!(
+    WsConnectOptions::new("wss://example.invalid/ws")
+      .try_with_sensitive_header("x-k", "bad\r\nv")
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+  assert!(
+    WsConnectOptions::new("wss://example.invalid/ws")
+      .try_with_bearer_token("bad\r\ntok")
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+  assert!(
+    WsConnectOptions::new("wss://example.invalid/ws")
+      .with_user_agent("bad\r\nua")
+      .resolve()
+      .unwrap_err()
+      .is_invalid_header_value()
+  );
+}
+
+#[cfg(any(feature = "tungstenite", feature = "tokio-tungstenite"))]
+#[test]
+fn ws_tls_config_and_frame_conversions() {
+  use std::sync::Arc;
+
+  use ::http::{HeaderMap, HeaderName, HeaderValue};
+  #[cfg(all(not(feature = "tungstenite"), feature = "tokio-tungstenite"))]
+  use tokio_tungstenite::tungstenite as ws_crate;
+  #[cfg(feature = "tungstenite")]
+  use tungstenite as ws_crate;
+  use ws_crate::{Bytes, Message, protocol::frame::Frame};
+
+  let cfg1 = shared_rustls_config();
+  let cfg2 = shared_rustls_config();
+  assert!(Arc::ptr_eq(&cfg1, &cfg2));
+
+  assert_eq!(
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Text(
+      String::from("hi")
+    ))),
+    Some(WsFrame::Text(String::from("hi")))
+  );
+  assert_eq!(
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Binary(vec![
+      1, 2
+    ]))),
+    Some(WsFrame::Binary(vec![1, 2]))
+  );
+  assert_eq!(
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Ping(vec![3, 4]))),
+    Some(WsFrame::Ping(vec![3, 4]))
+  );
+  assert_eq!(
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Pong(vec![5, 6]))),
+    Some(WsFrame::Pong(vec![5, 6]))
+  );
+  assert_eq!(
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Close)),
+    Some(WsFrame::Close)
+  );
+  assert_eq!(
+    super::tls::tungstenite_to_frame(Message::Frame(Frame::ping(Bytes::from_static(b"raw")))),
+    None
+  );
+
+  let mut extra = HeaderMap::new();
+  extra.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("v1"),
+  );
+  extra.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("v2"),
+  );
+  let resolved = WsConnectOptions::new("wss://example.invalid/stream")
+    .with_headers(extra)
+    .with_user_agent("tidecurl-tls-test")
+    .resolve()
+    .unwrap();
+  let req = super::tls::build_handshake_request(&resolved).unwrap();
+  assert_eq!(req.headers().get(USER_AGENT).unwrap(), "tidecurl-tls-test");
+  assert_eq!(req.headers().get_all("x-multi").iter().count(), 2);
+}
+
+#[cfg(feature = "tungstenite")]
+#[test]
+fn tungstenite_connector_control_frames_tls_and_error_paths() {
+  use std::{
+    io::{Read as _, Write as _},
+    net::TcpListener,
+    thread,
+  };
+
+  use tungstenite::Message;
+
+  // 1. Connect without connect_timeout, exchange Ping/Pong/Close, and read after peer close.
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server = thread::spawn(move || {
+    let (stream, _) = listener.accept().unwrap();
+    let mut ws = tungstenite::accept(stream).unwrap();
+
+    ws.send(Message::Pong(vec![9_u8].into())).unwrap();
+    assert_eq!(ws.read().unwrap(), Message::Pong(vec![5_u8, 6].into()));
+    ws.send(Message::Ping(vec![7_u8, 8].into())).unwrap();
+    loop {
+      match ws.read().unwrap() {
+        Message::Ping(payload) => {
+          assert_eq!(payload.as_ref(), &[1_u8, 2]);
+          break;
+        }
+        Message::Pong(_) => {}
+        other => panic!("unexpected server frame: {other:?}"),
+      }
+    }
+    ws.flush().unwrap();
+    ws.close(None).unwrap();
+    while ws.read().is_ok() {}
+  });
+
+  let opts = WsConnectOptions::new(format!("ws://{addr}/ctrl"))
+    .without_connect_timeout()
+    .resolve()
+    .unwrap();
+  let connector = TungsteniteConnector::default();
+  let mut transport = connector.connect(&opts).unwrap();
+
+  assert_eq!(
+    transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+    Some(WsFrame::Pong(vec![9]))
+  );
+  transport.send_frame(WsFrame::Pong(vec![5, 6])).unwrap();
+  assert_eq!(
+    transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+    Some(WsFrame::Ping(vec![7, 8]))
+  );
+  transport.send_frame(WsFrame::Ping(vec![1, 2])).unwrap();
+
+  let mut saw_close = false;
+  for _ in 0..4 {
+    match transport.read_frame(Some(Duration::from_secs(2))).unwrap() {
+      Some(WsFrame::Close) => {
+        saw_close = true;
+        break;
+      }
+      Some(WsFrame::Pong(_)) => {}
+      other => panic!("unexpected client frame before close: {other:?}"),
+    }
+  }
+  assert!(saw_close);
+  transport.close().unwrap();
+  // Subsequent read after close yields `Ok(Some(WsFrame::Close))`.
+  assert_eq!(
+    transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+    Some(WsFrame::Close)
+  );
+  // Closing an already-closed connection succeeds cleanly.
+  transport.close().unwrap();
+  server.join().unwrap();
+
+  // 2. Protocol error from malformed RFC 6455 reserved control frame.
+  let proto_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let proto_addr = proto_listener.local_addr().unwrap();
+  let proto_server = thread::spawn(move || {
+    let (stream, _) = proto_listener.accept().unwrap();
+    let ws = tungstenite::accept(stream).unwrap();
+    let mut raw = ws.into_inner();
+    raw.write_all(&[0x8B, 0x00]).unwrap();
+    raw.flush().unwrap();
+  });
+  let proto_opts = WsConnectOptions::new(format!("ws://{proto_addr}/proto"))
+    .resolve()
+    .unwrap();
+  let mut proto_transport = connector.connect(&proto_opts).unwrap();
+  assert!(
+    proto_transport
+      .read_frame(Some(Duration::from_secs(2)))
+      .is_err()
+  );
+  proto_server.join().unwrap();
+
+  // 3. TCP connection refused error path.
+  let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let closed_addr = closed_listener.local_addr().unwrap();
+  drop(closed_listener);
+  let refused_opts = WsConnectOptions::new(format!("ws://{closed_addr}/closed"))
+    .with_connect_timeout(Duration::from_secs(2))
+    .resolve()
+    .unwrap();
+  assert!(connector.connect(&refused_opts).is_err());
+
+  // 4. Plain HTTP rejection + `wss://` TLS connector branches (default & custom config).
+  let reject_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let reject_addr = reject_listener.local_addr().unwrap();
+  let reject_server = thread::spawn(move || {
+    for _ in 0..3 {
+      let (mut stream, _) = reject_listener.accept().unwrap();
+      let mut buf = [0_u8; 512];
+      let _ = stream.read(&mut buf);
+      let _ = stream
+        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      let _ = stream.flush();
+    }
+  });
+
+  let plain_reject_opts = WsConnectOptions::new(format!("ws://{reject_addr}/reject"))
+    .resolve()
+    .unwrap();
+  assert!(connector.connect(&plain_reject_opts).is_err());
+
+  let tls_opts = WsConnectOptions::new(format!("wss://{reject_addr}/tls"))
+    .resolve()
+    .unwrap();
+  assert!(connector.connect(&tls_opts).is_err());
+
+  let custom_tls_connector = TungsteniteConnector::with_tls_config(shared_rustls_config());
+  assert!(custom_tls_connector.connect(&tls_opts).is_err());
+  reject_server.join().unwrap();
+}
+
+#[cfg(feature = "tokio-tungstenite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokio_tungstenite_connector_control_frames_timeout_tls_and_error_paths() {
+  use futures_util::{SinkExt as _, StreamExt as _};
+  use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpListener,
+    sync::oneshot,
+  };
+  use tokio_tungstenite::tungstenite::Message;
+
+  // 1. Connect without connect_timeout, exchange Ping/Pong/Close, and read after EOF.
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server = tokio::spawn(async move {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+    ws.send(Message::Pong(vec![9_u8].into())).await.unwrap();
+    assert_eq!(
+      ws.next().await.unwrap().unwrap(),
+      Message::Pong(vec![5_u8, 6].into())
+    );
+    ws.send(Message::Ping(vec![7_u8, 8].into())).await.unwrap();
+    loop {
+      match ws.next().await.unwrap().unwrap() {
+        Message::Ping(payload) => {
+          assert_eq!(payload.as_ref(), &[1_u8, 2]);
+          break;
+        }
+        Message::Pong(_) => {}
+        other => panic!("unexpected server frame: {other:?}"),
+      }
+    }
+    ws.flush().await.unwrap();
+    ws.close(None).await.unwrap();
+    while let Some(Ok(_)) = ws.next().await {}
+  });
+
+  let opts = WsConnectOptions::new(format!("ws://{addr}/ctrl"))
+    .without_connect_timeout()
+    .resolve()
+    .unwrap();
+  let connector = TokioTungsteniteConnector::default();
+  let mut transport = connector.connect(&opts).await.unwrap();
+
+  assert_eq!(
+    transport.read_frame().await.unwrap(),
+    Some(WsFrame::Pong(vec![9]))
+  );
+  transport
+    .send_frame(WsFrame::Pong(vec![5, 6]))
+    .await
+    .unwrap();
+  assert_eq!(
+    transport.read_frame().await.unwrap(),
+    Some(WsFrame::Ping(vec![7, 8]))
+  );
+  transport
+    .send_frame(WsFrame::Ping(vec![1, 2]))
+    .await
+    .unwrap();
+
+  let mut saw_close = false;
+  for _ in 0..4 {
+    match transport.read_frame().await.unwrap() {
+      Some(WsFrame::Close) => {
+        saw_close = true;
+        break;
+      }
+      Some(WsFrame::Pong(_)) => {}
+      other => panic!("unexpected client frame before close: {other:?}"),
+    }
+  }
+  assert!(saw_close);
+  // Closing while in `ClosedByPeer` surfaces `Protocol(SendAfterClosing)`.
+  assert!(transport.close().await.is_err());
+  // Reading drives the auto-queued Close reply and observes stream termination.
+  assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+  // Closing an already-terminated stream succeeds cleanly.
+  transport.close().await.unwrap();
+  server.await.unwrap();
+
+  // 2. Protocol error from malformed RFC 6455 reserved control frame.
+  let proto_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let proto_addr = proto_listener.local_addr().unwrap();
+  let proto_server = tokio::spawn(async move {
+    let (stream, _) = proto_listener.accept().await.unwrap();
+    let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+    let mut raw = ws.into_inner();
+    raw.write_all(&[0x8B, 0x00]).await.unwrap();
+    raw.flush().await.unwrap();
+  });
+  let proto_opts = WsConnectOptions::new(format!("ws://{proto_addr}/proto"))
+    .resolve()
+    .unwrap();
+  let mut proto_transport = connector.connect(&proto_opts).await.unwrap();
+  assert!(proto_transport.read_frame().await.is_err());
+  proto_server.await.unwrap();
+
+  // 3. Handshake timeout path (`connect_timeout` expires before server responds).
+  let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let slow_addr = slow_listener.local_addr().unwrap();
+  let (release_tx, release_rx) = oneshot::channel::<()>();
+  let slow_server = tokio::spawn(async move {
+    let (_stream, _) = slow_listener.accept().await.unwrap();
+    let _ = release_rx.await;
+  });
+  let timeout_opts = WsConnectOptions::new(format!("ws://{slow_addr}/slow"))
+    .with_connect_timeout(Duration::from_millis(50))
+    .resolve()
+    .unwrap();
+  let timeout_err = connector.connect(&timeout_opts).await.unwrap_err();
+  assert!(matches!(
+    timeout_err,
+    tokio_tungstenite::tungstenite::Error::Io(ref io_err)
+      if io_err.kind() == std::io::ErrorKind::TimedOut
+  ));
+  let _ = release_tx.send(());
+  slow_server.await.unwrap();
+
+  // 4. `wss://` TLS connector branches (default & custom config).
+  let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let tls_addr = tls_listener.local_addr().unwrap();
+  let tls_server = tokio::spawn(async move {
+    for _ in 0..2 {
+      let (mut stream, _) = tls_listener.accept().await.unwrap();
+      let mut buf = [0_u8; 512];
+      let _ = stream.read(&mut buf).await;
+      let _ = stream
+        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await;
+      let _ = stream.flush().await;
+    }
+  });
+  let tls_opts = WsConnectOptions::new(format!("wss://{tls_addr}/tls"))
+    .resolve()
+    .unwrap();
+  assert!(connector.connect(&tls_opts).await.is_err());
+
+  let custom_tls = TokioTungsteniteConnector::with_tls_config(shared_rustls_config());
+  assert!(custom_tls.connect(&tls_opts).await.is_err());
+  tls_server.await.unwrap();
+}
