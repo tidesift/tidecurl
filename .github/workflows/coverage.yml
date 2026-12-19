@@ -59,6 +59,7 @@ jobs:
         run: |
           cargo llvm-cov clean --workspace
           cargo llvm-cov -p tidecurl-utils --all-features --no-report
+          cargo llvm-cov -p tidecurl-transport --all-features --no-report
           cargo llvm-cov -p tidecurl --all-features --no-report
           cargo llvm-cov --workspace --all-features --doc --no-report
           cargo llvm-cov report --doctests --lcov --output-path lcov.info

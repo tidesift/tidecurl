@@ -19,12 +19,13 @@ Pure `no_std` protocol primitives shared across every venue SDK, plus a feature-
 
 ## Introduction
 
-`tidecurl` hosts two workspace crates:
+`tidecurl` hosts three workspace crates:
 
 | Crate | Role |
 |---|---|
-| [`tidecurl`] | Umbrella facade re-exporting `tidecurl-utils` today and future per-venue `*curl` SDKs behind feature flags |
+| [`tidecurl`] | Umbrella facade re-exporting `tidecurl-utils`, optional `tidecurl-transport`, and future per-venue `*curl` SDKs behind feature flags |
 | [`tidecurl-utils`] | Shared `#![no_std]` (`alloc`/`std` independent), `#![forbid(unsafe_code)]`, zero-crypto Sans-I/O protocol utilities used across the `*curl` family |
+| [`tidecurl-transport`] | Shared `#![forbid(unsafe_code)]` Layer 2 HTTP (`ureq`, `reqwest`) and WebSocket (`tungstenite`, `tokio-tungstenite`) transport abstractions and drivers |
 
 ### What Lives in `tidecurl-utils`
 
@@ -52,6 +53,7 @@ Copyright (c) 2026 TideSift Authors.
 
 [`tidecurl`]: https://crates.io/crates/tidecurl
 [`tidecurl-utils`]: https://crates.io/crates/tidecurl-utils
+[`tidecurl-transport`]: https://crates.io/crates/tidecurl-transport
 [github-badge]: https://img.shields.io/badge/github-tidesift%2Ftidecurl-164E63?style=flat-square&logo=github&logoColor=67E8F9&labelColor=09121F
 [crates-badge]: https://img.shields.io/crates/v/tidecurl?style=flat-square&logo=rust&logoColor=67E8F9&label=crates.io&labelColor=09121F&color=0891B2
 [docs-badge]: https://img.shields.io/docsrs/tidecurl?style=flat-square&logo=docsdotrs&logoColor=67E8F9&label=docs.rs&labelColor=09121F&color=0E7490

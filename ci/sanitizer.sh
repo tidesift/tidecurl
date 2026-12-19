@@ -18,11 +18,15 @@ for san in $SANITIZERS; do
       RUSTFLAGS="-Z sanitizer=${san}" \
         cargo -Zbuild-std test -p tidecurl-utils --lib --tests --target "$TARGET" --all-features
       RUSTFLAGS="-Z sanitizer=${san}" \
+        cargo -Zbuild-std test -p tidecurl-transport --lib --tests --target "$TARGET" --all-features
+      RUSTFLAGS="-Z sanitizer=${san}" \
         cargo -Zbuild-std test -p tidecurl --lib --tests --target "$TARGET" --all-features
       ;;
     *)
       RUSTFLAGS="-Z sanitizer=${san}" \
         cargo test -p tidecurl-utils --lib --tests --target "$TARGET" --all-features
+      RUSTFLAGS="-Z sanitizer=${san}" \
+        cargo test -p tidecurl-transport --lib --tests --target "$TARGET" --all-features
       RUSTFLAGS="-Z sanitizer=${san}" \
         cargo test -p tidecurl --lib --tests --target "$TARGET" --all-features
       ;;

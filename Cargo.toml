@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["tidecurl-utils", "tidecurl"]
+members = ["tidecurl-utils", "tidecurl-transport", "tidecurl"]
 
 [workspace.package]
 edition = "2024"
@@ -12,14 +12,24 @@ repository = "https://github.com/tidesift/tidecurl"
 base64-simd = { version = "0.8", default-features = false }
 const-hex = { version = "1.20", default-features = false, features = ["core-error"] }
 fluent-uri = { version = "0.4", default-features = false, features = ["impl-error"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+http = "1.5"
 jiff = { version = "1", default-features = false }
 packvec = { version = "0.1.1", default-features = false, features = ["vitrina"] }
+reqwest = { version = "0.13" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", default-features = false, features = ["derive"] }
 serde_json = { version = "1", default-features = false }
 thiserror = { version = "2", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time", "macros"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+ureq = { version = "3" }
 vitrina = { version = "0.1", default-features = false, features = ["derive"] }
+webpki-roots = "1"
 
 tidecurl-utils = { version = "0.0.1", path = "tidecurl-utils", default-features = false }
+tidecurl-transport = { version = "0.0.1", path = "tidecurl-transport", default-features = false }
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"

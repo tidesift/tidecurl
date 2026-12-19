@@ -11,11 +11,23 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Shared `#![no_std]` Sans-I/O protocol utilities for the TideSift `*curl` client family.
 pub use tidecurl_utils as utils;
 
+/// Shared HTTP and WebSocket Layer 2 transport adapters (`ureq`, `reqwest`, `tungstenite`,
+/// `tokio-tungstenite`).
+#[cfg(feature = "transport")]
+#[cfg_attr(docsrs, doc(cfg(feature = "transport")))]
+pub use tidecurl_transport as transport;
+
 #[cfg(test)]
 mod tests {
   #[test]
   fn reexports_utils() {
     assert_eq!(crate::VERSION, env!("CARGO_PKG_VERSION"));
     assert_eq!(crate::utils::HttpMethod::Get.as_str(), "GET");
+  }
+
+  #[cfg(feature = "transport")]
+  #[test]
+  fn reexports_transport() {
+    assert!(!crate::transport::VERSION.is_empty());
   }
 }

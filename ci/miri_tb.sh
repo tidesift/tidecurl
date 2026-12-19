@@ -21,5 +21,8 @@ MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-tree-borrows
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
   cargo miri test -p tidecurl-utils --target "$TARGET" --no-default-features
 
+# `tidecurl-transport` uses `#![forbid(unsafe_code)]`, and its optional HTTP/TLS drivers
+# (`reqwest`, `ureq`, `rustls`/`aws-lc-sys`, OS sockets) pull C/assembly FFI that cannot run under
+# Miri. Run Miri on `tidecurl-utils` and the pure-Rust utility features of `tidecurl`.
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-tree-borrows" \
-  cargo miri test -p tidecurl --target "$TARGET" --all-features
+  cargo miri test -p tidecurl --target "$TARGET" --no-default-features --features std,serde,strict-serde,jiff,uri,hex,base64
