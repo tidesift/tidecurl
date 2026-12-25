@@ -1,6 +1,7 @@
 use core::alloc::Allocator;
 use std::sync::{Arc, LazyLock};
 
+use packvec::{Bytes, Utf8Bytes};
 use rustls::{ClientConfig, RootCertStore};
 #[cfg(all(not(feature = "tungstenite"), feature = "tokio-tungstenite"))]
 use tokio_tungstenite::tungstenite as ws_crate;
@@ -50,10 +51,10 @@ pub(crate) fn build_handshake_request<A: Allocator>(
 #[inline]
 pub(crate) fn frame_to_tungstenite(frame: WsFrame) -> Message {
   match frame {
-    WsFrame::Text(text) => Message::Text(text.into()),
-    WsFrame::Binary(bytes) => Message::Binary(bytes.into()),
-    WsFrame::Ping(bytes) => Message::Ping(bytes.into()),
-    WsFrame::Pong(bytes) => Message::Pong(bytes.into()),
+    WsFrame::Text(text) => Message::Text(text.into_string().into()),
+    WsFrame::Binary(bytes) => Message::Binary(bytes.into_vec().into()),
+    WsFrame::Ping(bytes) => Message::Ping(bytes.into_vec().into()),
+    WsFrame::Pong(bytes) => Message::Pong(bytes.into_vec().into()),
     WsFrame::Close => Message::Close(None),
   }
 }
@@ -62,10 +63,10 @@ pub(crate) fn frame_to_tungstenite(frame: WsFrame) -> Message {
 #[inline]
 pub(crate) fn tungstenite_to_frame(msg: Message) -> Option<WsFrame> {
   match msg {
-    Message::Text(text) => Some(WsFrame::Text(text.to_string())),
-    Message::Binary(bytes) => Some(WsFrame::Binary(bytes.to_vec())),
-    Message::Ping(bytes) => Some(WsFrame::Ping(bytes.to_vec())),
-    Message::Pong(bytes) => Some(WsFrame::Pong(bytes.to_vec())),
+    Message::Text(text) => Some(WsFrame::Text(Utf8Bytes::copy_from_str(text.as_str()))),
+    Message::Binary(bytes) => Some(WsFrame::Binary(Bytes::copy_from_slice(bytes.as_ref()))),
+    Message::Ping(bytes) => Some(WsFrame::Ping(Bytes::copy_from_slice(bytes.as_ref()))),
+    Message::Pong(bytes) => Some(WsFrame::Pong(Bytes::copy_from_slice(bytes.as_ref()))),
     Message::Close(_) => Some(WsFrame::Close),
     Message::Frame(_) => None,
   }

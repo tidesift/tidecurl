@@ -247,6 +247,10 @@ impl<A: Allocator> HttpClientOptions<A> {
   }
 
   /// Inserts a default HTTP header applied to every request unless overridden per request.
+  ///
+  /// [`http::HeaderMap`](::http::HeaderMap) hides only values marked sensitive in `Debug` output,
+  /// so any header carrying a key or secret should be marked with [`HeaderValue::set_sensitive`]
+  /// (or inserted via [`Self::try_with_sensitive_header`]).
   #[must_use]
   #[inline]
   pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {

@@ -1231,3 +1231,46 @@ fn custom_allocator_http_options_request_response_and_failed_response() {
     .unwrap();
   assert_eq!(*ok.body(), 2);
 }
+
+#[test]
+fn raw_http_request_debug_redacts_query_and_body() {
+  let secret = "do-not-print-me";
+  let secret_bytes_dbg = format!("{:?}", secret.as_bytes());
+  let secret_prefix_nums = "100, 111, 45";
+
+  let bodies = [
+    EncodedBody::Json(format!(r#"{{"token":"{secret}"}}"#).into_bytes()),
+    EncodedBody::Text(format!("token={secret}").into_bytes()),
+    EncodedBody::FormUrlEncoded(format!("auth={secret}").into_bytes()),
+  ];
+
+  for body in bodies {
+    let req = RawHttpRequest::post(
+      format!("https://api.example.invalid/v1/order?apiKey={secret}&sig={secret}"),
+      body,
+    );
+    let dbg = format!("{req:?}");
+    assert!(
+      dbg.contains("https://api.example.invalid/v1/order"),
+      "expected base URL in {dbg}"
+    );
+    assert!(
+      dbg.contains("query bytes"),
+      "expected query length in {dbg}"
+    );
+    assert!(!dbg.contains(secret), "secret leaked in {dbg}");
+    assert!(
+      !dbg.contains(&secret_bytes_dbg),
+      "secret byte list leaked in {dbg}"
+    );
+    assert!(
+      !dbg.contains(secret_prefix_nums),
+      "secret byte numbers leaked in {dbg}"
+    );
+  }
+
+  let no_query = RawHttpRequest::get("https://api.example.invalid/v1/time");
+  let no_query_dbg = format!("{no_query:?}");
+  assert!(no_query_dbg.contains("https://api.example.invalid/v1/time"));
+  assert!(!no_query_dbg.contains("query bytes"));
+}

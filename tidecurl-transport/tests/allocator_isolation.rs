@@ -73,10 +73,11 @@ fn options_and_ws_frames_allocate_exclusively_in_caller_allocator() {
     let ws_opts = WsConnectOptions::new_in(LONG_WS_URL, Global).without_user_agent();
     let _ = ws_opts.resolve().unwrap();
 
+    let text = WsFrame::text_in(LONG_UA, Global);
     let bin = WsFrame::binary_in(LONG_BODY, Global);
     let ping = WsFrame::ping_in(LONG_BODY, Global);
     let pong = WsFrame::pong_in(LONG_BODY, Global);
-    let _ = (bin.clone(), ping.clone(), pong.clone());
+    let _ = (text.clone(), bin.clone(), ping.clone(), pong.clone());
   });
   assert!(global.count_total > 0, "control must allocate on Global");
 
@@ -90,15 +91,17 @@ fn options_and_ws_frames_allocate_exclusively_in_caller_allocator() {
     let resolved = ws_opts.resolve().unwrap();
     assert_eq!(resolved.ws_url(), LONG_WS_URL);
 
+    let text = WsFrame::text_in(LONG_UA, &System);
     let bin = WsFrame::binary_in(LONG_BODY, &System);
     let ping = WsFrame::ping_in(LONG_BODY, &System);
     let pong = WsFrame::pong_in(LONG_BODY, &System);
+    assert_eq!(text.clone().unwrap_text().as_str(), LONG_UA);
     assert_eq!(bin.clone().unwrap_binary().as_slice(), LONG_BODY);
     assert_eq!(ping.clone().unwrap_ping().as_slice(), LONG_BODY);
     assert_eq!(pong.clone().unwrap_pong().as_slice(), LONG_BODY);
   });
   assert_eq!(
     isolated.count_total, 0,
-    "HttpClientOptions, WsConnectOptions::resolve, and WsFrame binary/control frames over &System must not allocate on Global"
+    "HttpClientOptions, WsConnectOptions::resolve, and all WsFrame payload variants over &System must not allocate on Global"
   );
 }

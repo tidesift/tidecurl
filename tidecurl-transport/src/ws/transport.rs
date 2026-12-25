@@ -8,39 +8,33 @@ use core::{
 };
 use std::alloc::Global;
 
+use packvec::{Bytes, Utf8Bytes};
 use vitrina::View;
 
 use super::ResolvedWsConnectOptions;
 
-fn copy_vec_in<A: Allocator>(bytes: &[u8], alloc: A) -> Vec<u8, A> {
-  let mut out = Vec::with_capacity_in(bytes.len(), alloc);
-  out.extend_from_slice(bytes);
-  out
-}
-
-fn try_copy_vec_in<A: Allocator>(bytes: &[u8], alloc: A) -> Result<Vec<u8, A>, AllocError> {
-  let mut out = Vec::new_in(alloc);
-  out.try_reserve_exact(bytes.len()).map_err(|_| AllocError)?;
-  out.extend_from_slice(bytes);
-  Ok(out)
-}
-
 /// Transport-agnostic WebSocket frame exchanged between venue clients and a backing transport
 /// (`tungstenite`, `tokio-tungstenite`, future `fulmar-ws`, or test mocks).
 ///
-/// Binary and control-frame payloads (`Binary`, `Ping`, `Pong`) allocate through `A`. `Text` holds
-/// `std::string::String` (which remains `Global`-backed on Rust 1.100) for source compatibility.
+/// All payload variants store compact [`packvec`] handles ([`Utf8Bytes`] for text and [`Bytes`] for
+/// binary and control frames) so short frames stay inline and larger frames allocate through `A`.
+///
+/// `Debug` output prints only the frame kind and payload byte length so authentication frames or
+/// private payloads are never leaked to logs.
+///
+/// [`SyncWsTransport`] and [`AsyncWsTransport`] currently take and return `WsFrame<Global>`; those
+/// traits can gain a defaulted allocator parameter in a future release without breaking callers.
 #[derive(View)]
 #[view(is(attrs(inline)), unwrap(attrs(inline)), try_unwrap(attrs(inline)))]
 pub enum WsFrame<A: Allocator = Global> {
   /// UTF-8 text message frame.
-  Text(String),
+  Text(Utf8Bytes<A>),
   /// Binary message frame.
-  Binary(Vec<u8, A>),
+  Binary(Bytes<A>),
   /// RFC 6455 Ping control frame.
-  Ping(Vec<u8, A>),
+  Ping(Bytes<A>),
   /// RFC 6455 Pong control frame.
-  Pong(Vec<u8, A>),
+  Pong(Bytes<A>),
   /// RFC 6455 Close control frame.
   Close,
 }
@@ -48,16 +42,16 @@ pub enum WsFrame<A: Allocator = Global> {
 impl<A: Allocator> fmt::Debug for WsFrame<A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
-      Self::Binary(bytes) => f.debug_tuple("Binary").field(bytes).finish(),
-      Self::Ping(bytes) => f.debug_tuple("Ping").field(bytes).finish(),
-      Self::Pong(bytes) => f.debug_tuple("Pong").field(bytes).finish(),
+      Self::Text(text) => f.debug_struct("Text").field("len", &text.len()).finish(),
+      Self::Binary(bytes) => f.debug_struct("Binary").field("len", &bytes.len()).finish(),
+      Self::Ping(bytes) => f.debug_struct("Ping").field("len", &bytes.len()).finish(),
+      Self::Pong(bytes) => f.debug_struct("Pong").field("len", &bytes.len()).finish(),
       Self::Close => f.write_str("Close"),
     }
   }
 }
 
-impl<A: Allocator + Clone> Clone for WsFrame<A> {
+impl<A: Allocator> Clone for WsFrame<A> {
   fn clone(&self) -> Self {
     match self {
       Self::Text(text) => Self::Text(text.clone()),
@@ -96,10 +90,28 @@ impl<A: Allocator> Hash for WsFrame<A> {
 }
 
 impl<A: Allocator> WsFrame<A> {
+  /// Constructs a [`Self::Text`] frame by copying `text` into `alloc`.
+  #[inline]
+  pub fn text_in(text: &str, alloc: A) -> Self {
+    Self::Text(Utf8Bytes::copy_from_str_in(text, alloc))
+  }
+
+  /// Fallibly constructs a [`Self::Text`] frame by copying `text` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_text_in(text: &str, alloc: A) -> Result<Self, AllocError> {
+    Utf8Bytes::try_copy_from_str_in(text, alloc)
+      .map(Self::Text)
+      .map_err(|_| AllocError)
+  }
+
   /// Constructs a [`Self::Binary`] frame by copying `bytes` into `alloc`.
   #[inline]
   pub fn binary_in(bytes: &[u8], alloc: A) -> Self {
-    Self::Binary(copy_vec_in(bytes, alloc))
+    Self::Binary(Bytes::copy_from_slice_in(bytes, alloc))
   }
 
   /// Fallibly constructs a [`Self::Binary`] frame by copying `bytes` into `alloc`.
@@ -109,13 +121,15 @@ impl<A: Allocator> WsFrame<A> {
   /// Returns [`AllocError`] if `alloc` refuses the reservation.
   #[inline]
   pub fn try_binary_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
-    try_copy_vec_in(bytes, alloc).map(Self::Binary)
+    Bytes::try_copy_from_slice_in(bytes, alloc)
+      .map(Self::Binary)
+      .map_err(|_| AllocError)
   }
 
   /// Constructs a [`Self::Ping`] frame by copying `bytes` into `alloc`.
   #[inline]
   pub fn ping_in(bytes: &[u8], alloc: A) -> Self {
-    Self::Ping(copy_vec_in(bytes, alloc))
+    Self::Ping(Bytes::copy_from_slice_in(bytes, alloc))
   }
 
   /// Fallibly constructs a [`Self::Ping`] frame by copying `bytes` into `alloc`.
@@ -125,13 +139,15 @@ impl<A: Allocator> WsFrame<A> {
   /// Returns [`AllocError`] if `alloc` refuses the reservation.
   #[inline]
   pub fn try_ping_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
-    try_copy_vec_in(bytes, alloc).map(Self::Ping)
+    Bytes::try_copy_from_slice_in(bytes, alloc)
+      .map(Self::Ping)
+      .map_err(|_| AllocError)
   }
 
   /// Constructs a [`Self::Pong`] frame by copying `bytes` into `alloc`.
   #[inline]
   pub fn pong_in(bytes: &[u8], alloc: A) -> Self {
-    Self::Pong(copy_vec_in(bytes, alloc))
+    Self::Pong(Bytes::copy_from_slice_in(bytes, alloc))
   }
 
   /// Fallibly constructs a [`Self::Pong`] frame by copying `bytes` into `alloc`.
@@ -141,16 +157,19 @@ impl<A: Allocator> WsFrame<A> {
   /// Returns [`AllocError`] if `alloc` refuses the reservation.
   #[inline]
   pub fn try_pong_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
-    try_copy_vec_in(bytes, alloc).map(Self::Pong)
+    Bytes::try_copy_from_slice_in(bytes, alloc)
+      .map(Self::Pong)
+      .map_err(|_| AllocError)
   }
 
-  /// Returns a shared reference to the payload allocator for `Binary`, `Ping`, or `Pong` frames,
-  /// or `None` for `Text` and `Close`.
+  /// Returns a shared reference to the heap allocator backing the frame payload, or `None` when
+  /// the payload is stored inline, static, empty, or [`Self::Close`].
   #[inline]
   pub fn allocator(&self) -> Option<&A> {
     match self {
-      Self::Binary(bytes) | Self::Ping(bytes) | Self::Pong(bytes) => Some(bytes.allocator()),
-      Self::Text(_) | Self::Close => None,
+      Self::Text(text) => text.allocator(),
+      Self::Binary(bytes) | Self::Ping(bytes) | Self::Pong(bytes) => bytes.allocator(),
+      Self::Close => None,
     }
   }
 }

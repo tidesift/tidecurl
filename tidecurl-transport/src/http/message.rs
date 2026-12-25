@@ -32,14 +32,32 @@ pub fn to_http_method(method: HttpMethod) -> Method {
   }
 }
 
+struct RedactedUrl<'a>(&'a str);
+
+impl fmt::Debug for RedactedUrl<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self.0.split_once('?') {
+      Some((base, query)) => write!(f, "{base:?} (+{} query bytes)", query.len()),
+      None => fmt::Debug::fmt(self.0, f),
+    }
+  }
+}
+
 /// Wire-ready, venue-agnostic HTTP request dispatched through a [`SyncHttpTransport`](super::SyncHttpTransport)
 /// or [`AsyncHttpTransport`](super::AsyncHttpTransport).
 ///
-/// Header values marked sensitive (`HeaderValue::set_sensitive(true)`) are automatically redacted in
-/// `Debug` output by [`http::HeaderMap`](::http::HeaderMap).
+/// `Debug` output prints the URL only up to `?` (with the query string's byte length if present)
+/// and prints only the variant kind and byte length of `body`, so API keys, signatures, or tokens
+/// in query strings or request bodies are not leaked to logs. Header values marked sensitive
+/// (`HeaderValue::set_sensitive(true)`) are automatically redacted in `Debug` output by
+/// [`http::HeaderMap`](::http::HeaderMap).
 ///
 /// The URL and request body allocate through `A`. `headers` uses `http::HeaderMap`, which
 /// allocates on `Global` once headers are inserted (an empty `HeaderMap` does not allocate).
+/// [`SyncHttpTransport`](super::SyncHttpTransport) and
+/// [`AsyncHttpTransport`](super::AsyncHttpTransport) currently take `RawHttpRequest<Global>`;
+/// those traits can gain a defaulted allocator parameter in a future release without breaking
+/// callers.
 pub struct RawHttpRequest<A: Allocator = Global> {
   method: HttpMethod,
   url: Utf8Bytes<A>,
@@ -51,7 +69,7 @@ impl<A: Allocator> fmt::Debug for RawHttpRequest<A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("RawHttpRequest")
       .field("method", &self.method)
-      .field("url", &self.url)
+      .field("url", &RedactedUrl(self.url.as_str()))
       .field("headers", &self.headers)
       .field("body", &self.body)
       .finish()
@@ -191,6 +209,10 @@ impl<A: Allocator> RawHttpRequest<A> {
   }
 
   /// Inserts a typed HTTP header, replacing any existing entries for `name`.
+  ///
+  /// [`http::HeaderMap`](::http::HeaderMap) hides only values marked sensitive in `Debug` output,
+  /// so any header carrying a key or secret should be marked with [`HeaderValue::set_sensitive`]
+  /// (or inserted via [`Self::try_with_sensitive_header`]).
   #[must_use]
   #[inline]
   pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
@@ -314,7 +336,10 @@ impl fmt::Debug for RedactedHeaders<'_> {
 /// leaked to logs.
 ///
 /// The raw body buffer allocates through `A`. `headers` uses `http::HeaderMap`, which allocates on
-/// `Global` once headers are inserted.
+/// `Global` once headers are inserted. [`SyncHttpTransport`](super::SyncHttpTransport) and
+/// [`AsyncHttpTransport`](super::AsyncHttpTransport) currently return `RawHttpResponse<Global>`;
+/// those traits can gain a defaulted allocator parameter in a future release without breaking
+/// callers.
 pub struct RawHttpResponse<A: Allocator = Global> {
   status: StatusCode,
   version: Version,

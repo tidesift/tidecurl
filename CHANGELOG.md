@@ -6,7 +6,8 @@ All notable changes to this project will be documented in this file.
 
 - Bump `packvec` to `0.2` and raise the workspace MSRV to Rust `1.100` for `core::alloc::Allocator`.
 - Re-export `core::alloc::{AllocError, Allocator}`, `Global` (under `alloc`/`std`), and `packvec::{Bytes, BytesMut, Utf8Bytes, Utf8BytesMut}` from `tidecurl-utils` and `tidecurl-transport`.
-- Parameterize allocating types in `tidecurl-utils` (`SlidingWindowBudget<A>`, `SubscriptionSet<T, A>`, `QueryBuilder<A>`, `EncodedBody<A>`, `HttpStatusError<A>`, `JsonError<A>`, `ValidatedEndpoint<A>`) and `tidecurl-transport` (`HttpClientOptions<A>`, `ResolvedHttpClientOptions<A>`, `RawHttpRequest<A>`, `RawHttpResponse<A>`, `FailedResponse<E, A>`, `WsConnectOptions<A>`, `ResolvedWsConnectOptions<A>`, `WsFrame<A>`) over `A: Allocator = Global` with `*_in` / `with_capacity_in` / `try_*_in` constructors, plus allocator-aware helpers on `L2Book`, `SerdeJson`, `hex`, and `base64`.
+- Parameterize allocating types in `tidecurl-utils` (`SlidingWindowBudget<A>`, `SubscriptionSet<T, A>`, `QueryBuilder<A>`, `EncodedBody<A>`, `HttpStatusError<A>`, `JsonError<A>`, `ValidatedEndpoint<A>`) and `tidecurl-transport` (`HttpClientOptions<A>`, `ResolvedHttpClientOptions<A>`, `RawHttpRequest<A>`, `RawHttpResponse<A>`, `FailedResponse<E, A>`, `WsConnectOptions<A>`, `ResolvedWsConnectOptions<A>`, `WsFrame<A>` with `Utf8Bytes<A>`/`Bytes<A>` payloads) over `A: Allocator = Global` with `*_in` / `with_capacity_in` / `try_*_in` constructors, plus allocator-aware helpers on `L2Book`, `SerdeJson`, `hex`, and `base64`.
+- Redact query strings in `RawHttpRequest` `Debug` output and print only variant kind and byte length in `EncodedBody` and `WsFrame` `Debug` output so secrets are never logged.
 
 ## 0.0.2 (2026-12-25)
 

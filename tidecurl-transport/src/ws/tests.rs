@@ -192,14 +192,12 @@ fn tungstenite_connector_roundtrips_frames_headers_and_read_timeout() {
   let connector = TungsteniteConnector::new();
   let mut transport = connector.connect(&options).unwrap();
 
-  transport
-    .send_frame(WsFrame::Text(String::from("hello")))
-    .unwrap();
+  transport.send_frame(WsFrame::Text("hello".into())).unwrap();
   let reply = transport.read_frame(Some(Duration::from_secs(2))).unwrap();
-  assert_eq!(reply, Some(WsFrame::Text(String::from("world"))));
+  assert_eq!(reply, Some(WsFrame::Text("world".into())));
 
   transport
-    .send_frame(WsFrame::Binary(vec![1, 2, 3]))
+    .send_frame(WsFrame::Binary(crate::Bytes::from_static(&[1, 2, 3])))
     .unwrap();
   let timed_out = transport
     .read_frame(Some(Duration::from_millis(15)))
@@ -207,7 +205,10 @@ fn tungstenite_connector_roundtrips_frames_headers_and_read_timeout() {
   assert_eq!(timed_out, None);
 
   let binary = transport.read_frame(Some(Duration::from_secs(2))).unwrap();
-  assert_eq!(binary, Some(WsFrame::Binary(vec![4, 5, 6])));
+  assert_eq!(
+    binary,
+    Some(WsFrame::Binary(crate::Bytes::from_static(&[4, 5, 6])))
+  );
 
   transport.close().unwrap();
   server.join().unwrap();
@@ -270,21 +271,21 @@ async fn tokio_tungstenite_connector_roundtrips_frames_and_headers() {
   let mut transport = connector.connect(&options).await.unwrap();
 
   transport
-    .send_frame(WsFrame::Text(String::from("ping-text")))
+    .send_frame(WsFrame::Text("ping-text".into()))
     .await
     .unwrap();
   assert_eq!(
     transport.read_frame().await.unwrap(),
-    Some(WsFrame::Text(String::from("pong-text")))
+    Some(WsFrame::Text("pong-text".into()))
   );
 
   transport
-    .send_frame(WsFrame::Binary(vec![9, 8, 7]))
+    .send_frame(WsFrame::Binary(crate::Bytes::from_static(&[9, 8, 7])))
     .await
     .unwrap();
   assert_eq!(
     transport.read_frame().await.unwrap(),
-    Some(WsFrame::Binary(vec![6, 5, 4]))
+    Some(WsFrame::Binary(crate::Bytes::from_static(&[6, 5, 4])))
   );
 
   transport.close().await.unwrap();
@@ -429,38 +430,40 @@ fn ws_tls_config_and_frame_conversions() {
   use tokio_tungstenite::tungstenite as ws_crate;
   #[cfg(feature = "tungstenite")]
   use tungstenite as ws_crate;
-  use ws_crate::{Bytes, Message, protocol::frame::Frame};
+  use ws_crate::{Bytes as WsBytes, Message, protocol::frame::Frame};
 
   let cfg1 = shared_rustls_config();
   let cfg2 = shared_rustls_config();
   assert!(Arc::ptr_eq(&cfg1, &cfg2));
 
   assert_eq!(
-    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Text(
-      String::from("hi")
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Text("hi".into()))),
+    Some(WsFrame::Text("hi".into()))
+  );
+  assert_eq!(
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Binary(
+      crate::Bytes::from_static(&[1, 2])
     ))),
-    Some(WsFrame::Text(String::from("hi")))
+    Some(WsFrame::Binary(crate::Bytes::from_static(&[1, 2])))
   );
   assert_eq!(
-    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Binary(vec![
-      1, 2
-    ]))),
-    Some(WsFrame::Binary(vec![1, 2]))
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Ping(
+      crate::Bytes::from_static(&[3, 4])
+    ))),
+    Some(WsFrame::Ping(crate::Bytes::from_static(&[3, 4])))
   );
   assert_eq!(
-    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Ping(vec![3, 4]))),
-    Some(WsFrame::Ping(vec![3, 4]))
-  );
-  assert_eq!(
-    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Pong(vec![5, 6]))),
-    Some(WsFrame::Pong(vec![5, 6]))
+    super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Pong(
+      crate::Bytes::from_static(&[5, 6])
+    ))),
+    Some(WsFrame::Pong(crate::Bytes::from_static(&[5, 6])))
   );
   assert_eq!(
     super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Close)),
     Some(WsFrame::Close)
   );
   assert_eq!(
-    super::tls::tungstenite_to_frame(Message::Frame(Frame::ping(Bytes::from_static(b"raw")))),
+    super::tls::tungstenite_to_frame(Message::Frame(Frame::ping(WsBytes::from_static(b"raw")))),
     None
   );
 
@@ -528,14 +531,18 @@ fn tungstenite_connector_control_frames_tls_and_error_paths() {
 
   assert_eq!(
     transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
-    Some(WsFrame::Pong(vec![9]))
+    Some(WsFrame::Pong(crate::Bytes::from_static(&[9])))
   );
-  transport.send_frame(WsFrame::Pong(vec![5, 6])).unwrap();
+  transport
+    .send_frame(WsFrame::Pong(crate::Bytes::from_static(&[5, 6])))
+    .unwrap();
   assert_eq!(
     transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
-    Some(WsFrame::Ping(vec![7, 8]))
+    Some(WsFrame::Ping(crate::Bytes::from_static(&[7, 8])))
   );
-  transport.send_frame(WsFrame::Ping(vec![1, 2])).unwrap();
+  transport
+    .send_frame(WsFrame::Ping(crate::Bytes::from_static(&[1, 2])))
+    .unwrap();
 
   let mut saw_close = false;
   for _ in 0..4 {
@@ -667,18 +674,18 @@ async fn tokio_tungstenite_connector_control_frames_timeout_tls_and_error_paths(
 
   assert_eq!(
     transport.read_frame().await.unwrap(),
-    Some(WsFrame::Pong(vec![9]))
+    Some(WsFrame::Pong(crate::Bytes::from_static(&[9])))
   );
   transport
-    .send_frame(WsFrame::Pong(vec![5, 6]))
+    .send_frame(WsFrame::Pong(crate::Bytes::from_static(&[5, 6])))
     .await
     .unwrap();
   assert_eq!(
     transport.read_frame().await.unwrap(),
-    Some(WsFrame::Ping(vec![7, 8]))
+    Some(WsFrame::Ping(crate::Bytes::from_static(&[7, 8])))
   );
   transport
-    .send_frame(WsFrame::Ping(vec![1, 2]))
+    .send_frame(WsFrame::Ping(crate::Bytes::from_static(&[1, 2])))
     .await
     .unwrap();
 
@@ -799,14 +806,20 @@ fn custom_allocator_ws_options_and_frames() {
   let resolved2 = from_ep.resolve_in(&System).unwrap();
   assert_eq!(resolved2.ws_url(), long_ws);
 
-  let bin = WsFrame::try_binary_in(&[1_u8, 2, 3, 4], &System).unwrap();
-  let ping = WsFrame::try_ping_in(&[5_u8, 6], &System).unwrap();
-  let pong = WsFrame::try_pong_in(&[7_u8, 8], &System).unwrap();
+  let long_text = "tidecurl-ws-custom-allocator-text-frame-exceeding-inline-capacity";
+  let long_bytes = b"tidecurl-ws-custom-allocator-binary-frame-exceeding-inline-capacity";
+  let text = WsFrame::try_text_in(long_text, &System).unwrap();
+  let bin = WsFrame::try_binary_in(long_bytes, &System).unwrap();
+  let ping = WsFrame::try_ping_in(long_bytes, &System).unwrap();
+  let pong = WsFrame::try_pong_in(long_bytes, &System).unwrap();
+  assert!(text.is_text() && text.allocator().is_some());
   assert!(bin.is_binary() && bin.allocator().is_some());
   assert!(ping.is_ping() && ping.allocator().is_some());
   assert!(pong.is_pong() && pong.allocator().is_some());
+  assert_eq!(text.clone(), text);
   assert_eq!(bin.clone(), bin);
   assert!(format!("{bin:?}").contains("Binary"));
+  assert_eq!(WsFrame::text_in("hi", System).unwrap_text().as_str(), "hi");
   assert_eq!(
     WsFrame::binary_in(b"ab", System).unwrap_binary().as_slice(),
     b"ab"
@@ -820,10 +833,60 @@ fn custom_allocator_ws_options_and_frames() {
     b"q"
   );
   assert!(WsFrame::<System>::Close.allocator().is_none());
-  assert!(
-    WsFrame::<System>::Text(String::from("hi"))
-      .allocator()
-      .is_none()
+  assert!(WsFrame::text_in("hi", System).allocator().is_none());
+}
+
+#[test]
+fn ws_frame_debug_hides_payload_contents() {
+  let secret = "do-not-print-me";
+  let secret_bytes_dbg = format!("{:?}", secret.as_bytes());
+  let secret_prefix_nums = "100, 111, 45";
+
+  let frames = [
+    (
+      "Text",
+      WsFrame::Text(crate::Utf8Bytes::copy_from_str(&format!(
+        r#"{{"op":"auth","token":"{secret}"}}"#
+      ))),
+    ),
+    (
+      "Binary",
+      WsFrame::Binary(crate::Bytes::copy_from_slice(
+        format!("bin:{secret}").as_bytes(),
+      )),
+    ),
+    (
+      "Ping",
+      WsFrame::Ping(crate::Bytes::copy_from_slice(
+        format!("ping:{secret}").as_bytes(),
+      )),
+    ),
+    (
+      "Pong",
+      WsFrame::Pong(crate::Bytes::copy_from_slice(
+        format!("pong:{secret}").as_bytes(),
+      )),
+    ),
+  ];
+
+  for (kind, frame) in frames {
+    let dbg = format!("{frame:?}");
+    assert!(dbg.contains(kind), "expected variant {kind} in {dbg}");
+    assert!(dbg.contains("len:"), "expected byte length in {dbg}");
+    assert!(!dbg.contains(secret), "secret text leaked in {dbg}");
+    assert!(
+      !dbg.contains(&secret_bytes_dbg),
+      "secret byte list leaked in {dbg}"
+    );
+    assert!(
+      !dbg.contains(secret_prefix_nums),
+      "secret byte numbers leaked in {dbg}"
+    );
+  }
+
+  assert_eq!(
+    format!("{:?}", WsFrame::<std::alloc::Global>::Close),
+    "Close"
   );
 }
 
