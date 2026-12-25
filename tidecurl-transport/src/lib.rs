@@ -7,11 +7,16 @@
 /// The version of this crate, as `Cargo.toml` declares it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Re-exported standard allocator trait and error type from `core::alloc`.
+pub use core::alloc::{AllocError, Allocator};
+/// Re-exported default global allocator from `std::alloc`.
+pub use std::alloc::Global;
+
 /// Re-exported `http` crate types (`HeaderMap`, `HeaderName`, `HeaderValue`, `Method`, `Response`,
 /// `StatusCode`, `Uri`, `Version`).
 pub use ::http as http_types;
-/// Re-exported compact UTF-8 string type shared across the TideSift `*curl` family.
-pub use packvec::Utf8Bytes;
+/// Re-exported compact byte and UTF-8 string handles shared across the TideSift `*curl` family.
+pub use packvec::{Bytes, BytesMut, Utf8Bytes, Utf8BytesMut};
 
 /// Transport-agnostic HTTP client configuration, wire messages, and sync/async drivers.
 pub mod http;

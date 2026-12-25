@@ -1,3 +1,4 @@
+use core::alloc::Allocator;
 use std::sync::{Arc, LazyLock};
 
 use rustls::{ClientConfig, RootCertStore};
@@ -31,8 +32,8 @@ pub fn shared_rustls_config() -> Arc<ClientConfig> {
 
 /// Builds an RFC 6455 HTTP upgrade request from [`ResolvedWsConnectOptions`], injecting configured
 /// handshake headers and `User-Agent`.
-pub(crate) fn build_handshake_request(
-  options: &ResolvedWsConnectOptions,
+pub(crate) fn build_handshake_request<A: Allocator>(
+  options: &ResolvedWsConnectOptions<A>,
 ) -> Result<::http::Request<()>, ws_crate::Error> {
   let mut req = options.ws_url().into_client_request()?;
   let extra = options.build_handshake_headers();

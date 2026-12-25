@@ -1,3 +1,6 @@
+use core::alloc::Allocator;
+use std::alloc::Global;
+
 use ::http::{
   HeaderMap, HeaderValue,
   header::{CONTENT_TYPE, USER_AGENT},
@@ -48,13 +51,15 @@ impl UreqTransport {
   }
 
   /// Validates `options` and constructs a configured [`UreqTransport`].
-  pub fn from_options(options: &HttpClientOptions) -> Result<Self, HttpOptionsError> {
-    let resolved = options.resolve()?;
+  pub fn from_options<A: Allocator>(
+    options: &HttpClientOptions<A>,
+  ) -> Result<Self, HttpOptionsError> {
+    let resolved = options.resolve_in(Global)?;
     Ok(Self::from_resolved(&resolved))
   }
 
   /// Constructs a [`UreqTransport`] from already validated [`ResolvedHttpClientOptions`].
-  pub fn from_resolved(resolved: &ResolvedHttpClientOptions) -> Self {
+  pub fn from_resolved<A: Allocator>(resolved: &ResolvedHttpClientOptions<A>) -> Self {
     let mut cfg = Agent::config_builder()
       .timeout_global(resolved.timeout())
       .timeout_connect(resolved.connect_timeout());
@@ -67,17 +72,20 @@ impl UreqTransport {
 
   /// Validates `options` and constructs a [`UreqTransport`] reusing a caller-supplied
   /// [`ureq::Agent`].
-  pub fn from_options_with_agent(
+  pub fn from_options_with_agent<A: Allocator>(
     agent: Agent,
-    options: &HttpClientOptions,
+    options: &HttpClientOptions<A>,
   ) -> Result<Self, HttpOptionsError> {
-    let resolved = options.resolve()?;
+    let resolved = options.resolve_in(Global)?;
     Ok(Self::from_resolved_with_agent(agent, &resolved))
   }
 
   /// Constructs a [`UreqTransport`] from a caller-supplied [`ureq::Agent`] and already validated
   /// [`ResolvedHttpClientOptions`].
-  pub fn from_resolved_with_agent(agent: Agent, resolved: &ResolvedHttpClientOptions) -> Self {
+  pub fn from_resolved_with_agent<A: Allocator>(
+    agent: Agent,
+    resolved: &ResolvedHttpClientOptions<A>,
+  ) -> Self {
     let mut headers = resolved.default_headers().clone();
     if let Some(ua) = resolved.user_agent()
       && !headers.contains_key(USER_AGENT)

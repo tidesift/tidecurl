@@ -1,4 +1,5 @@
-use core::time::Duration;
+use core::{alloc::Allocator, fmt, time::Duration};
+use std::alloc::Global;
 
 use ::http::{
   HeaderMap, HeaderName, HeaderValue,
@@ -61,12 +62,56 @@ pub enum HttpOptionsError {
 /// 1. Per-request headers on [`RawHttpRequest`](super::RawHttpRequest)
 /// 2. Default headers configured here (for example `Authorization` or `x-api-key`)
 /// 3. Implicit `Content-Type` derived from non-empty [`tidecurl_utils::EncodedBody`]
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct HttpClientOptions {
+///
+/// The custom `User-Agent` string allocates through `A`. `default_headers` uses `http::HeaderMap`,
+/// which allocates on `Global` once headers are inserted (an empty `HeaderMap` does not allocate).
+pub struct HttpClientOptions<A: Allocator = Global> {
   default_headers: HeaderMap,
   timeout: Option<Duration>,
   connect_timeout: Option<Duration>,
-  user_agent: Option<Utf8Bytes>,
+  user_agent: Option<Utf8Bytes<A>>,
+  alloc: A,
+}
+
+impl<A: Allocator> fmt::Debug for HttpClientOptions<A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("HttpClientOptions")
+      .field("default_headers", &self.default_headers)
+      .field("timeout", &self.timeout)
+      .field("connect_timeout", &self.connect_timeout)
+      .field("user_agent", &self.user_agent)
+      .finish()
+  }
+}
+
+impl<A: Allocator + Clone> Clone for HttpClientOptions<A> {
+  fn clone(&self) -> Self {
+    Self {
+      default_headers: self.default_headers.clone(),
+      timeout: self.timeout,
+      connect_timeout: self.connect_timeout,
+      user_agent: self.user_agent.clone(),
+      alloc: self.alloc.clone(),
+    }
+  }
+}
+
+impl<A: Allocator> PartialEq for HttpClientOptions<A> {
+  fn eq(&self, other: &Self) -> bool {
+    self.default_headers == other.default_headers
+      && self.timeout == other.timeout
+      && self.connect_timeout == other.connect_timeout
+      && self.user_agent == other.user_agent
+  }
+}
+
+impl<A: Allocator> Eq for HttpClientOptions<A> {}
+
+impl Default for HttpClientOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new_in(Global)
+  }
 }
 
 impl HttpClientOptions {
@@ -75,6 +120,26 @@ impl HttpClientOptions {
   #[inline]
   pub fn new() -> Self {
     Self::default()
+  }
+}
+
+impl<A: Allocator> HttpClientOptions<A> {
+  /// Creates deterministic default HTTP client options backed by `alloc`.
+  #[inline]
+  pub fn new_in(alloc: A) -> Self {
+    Self {
+      default_headers: HeaderMap::new(),
+      timeout: None,
+      connect_timeout: None,
+      user_agent: None,
+      alloc,
+    }
+  }
+
+  /// Returns a shared reference to the allocator used for owned string storage.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    &self.alloc
   }
 
   /// Returns the configured default HTTP headers.
@@ -139,11 +204,27 @@ impl HttpClientOptions {
     self.user_agent.as_deref()
   }
 
-  /// Sets a custom `User-Agent` string attached to outgoing requests.
+  /// Sets a custom `User-Agent` string attached to outgoing requests, allocated in `self`'s
+  /// allocator.
   #[must_use]
   #[inline]
-  pub fn with_user_agent(mut self, user_agent: impl AsRef<str>) -> Self {
-    self.user_agent = Some(Utf8Bytes::copy_from_str(user_agent.as_ref()));
+  pub fn with_user_agent(mut self, user_agent: impl AsRef<str>) -> Self
+  where
+    A: Clone,
+  {
+    self.user_agent = Some(Utf8Bytes::copy_from_str_in(
+      user_agent.as_ref(),
+      self.alloc.clone(),
+    ));
+    self
+  }
+
+  /// Sets a custom `User-Agent` string from an already-allocated [`Utf8Bytes`] handle without
+  /// copying.
+  #[must_use]
+  #[inline]
+  pub fn with_user_agent_utf8(mut self, user_agent: Utf8Bytes<A>) -> Self {
+    self.user_agent = Some(user_agent);
     self
   }
 
@@ -206,8 +287,25 @@ impl HttpClientOptions {
     Ok(self)
   }
 
-  /// Validates all fields and produces an immutable [`ResolvedHttpClientOptions`].
-  pub fn resolve(&self) -> Result<ResolvedHttpClientOptions, HttpOptionsError> {
+  /// Validates all fields and produces an immutable [`ResolvedHttpClientOptions`] in `self`'s
+  /// allocator.
+  #[inline]
+  pub fn resolve(&self) -> Result<ResolvedHttpClientOptions<A>, HttpOptionsError>
+  where
+    A: Clone,
+  {
+    self.resolve_in(self.alloc.clone())
+  }
+
+  /// Validates all fields and produces an immutable [`ResolvedHttpClientOptions`] storing any
+  /// custom `User-Agent` in `alloc`.
+  ///
+  /// Note: validating a non-`None` `User-Agent` invokes `http::HeaderValue::from_str`, which
+  /// temporarily allocates on `Global` inside the `http` crate.
+  pub fn resolve_in<B: Allocator>(
+    &self,
+    alloc: B,
+  ) -> Result<ResolvedHttpClientOptions<B>, HttpOptionsError> {
     if matches!(self.timeout, Some(d) if d.is_zero()) {
       return Err(HttpOptionsError::ZeroTimeout(TimeoutField::Request));
     }
@@ -221,7 +319,7 @@ impl HttpClientOptions {
           return Err(HttpOptionsError::EmptyUserAgent);
         }
         HeaderValue::from_str(trimmed)?;
-        Some(Utf8Bytes::copy_from_str(trimmed))
+        Some(Utf8Bytes::copy_from_str_in(trimmed, alloc))
       }
       None => None,
     };
@@ -236,15 +334,47 @@ impl HttpClientOptions {
 }
 
 /// Validated, immutable HTTP client configuration produced by [`HttpClientOptions::resolve`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedHttpClientOptions {
+pub struct ResolvedHttpClientOptions<A: Allocator = Global> {
   default_headers: HeaderMap,
   timeout: Option<Duration>,
   connect_timeout: Option<Duration>,
-  user_agent: Option<Utf8Bytes>,
+  user_agent: Option<Utf8Bytes<A>>,
 }
 
-impl ResolvedHttpClientOptions {
+impl<A: Allocator> fmt::Debug for ResolvedHttpClientOptions<A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ResolvedHttpClientOptions")
+      .field("default_headers", &self.default_headers)
+      .field("timeout", &self.timeout)
+      .field("connect_timeout", &self.connect_timeout)
+      .field("user_agent", &self.user_agent)
+      .finish()
+  }
+}
+
+impl<A: Allocator> Clone for ResolvedHttpClientOptions<A> {
+  fn clone(&self) -> Self {
+    Self {
+      default_headers: self.default_headers.clone(),
+      timeout: self.timeout,
+      connect_timeout: self.connect_timeout,
+      user_agent: self.user_agent.clone(),
+    }
+  }
+}
+
+impl<A: Allocator> PartialEq for ResolvedHttpClientOptions<A> {
+  fn eq(&self, other: &Self) -> bool {
+    self.default_headers == other.default_headers
+      && self.timeout == other.timeout
+      && self.connect_timeout == other.connect_timeout
+      && self.user_agent == other.user_agent
+  }
+}
+
+impl<A: Allocator> Eq for ResolvedHttpClientOptions<A> {}
+
+impl<A: Allocator> ResolvedHttpClientOptions<A> {
   /// Returns the validated default HTTP headers.
   #[inline]
   pub const fn default_headers(&self) -> &HeaderMap {
@@ -267,6 +397,13 @@ impl ResolvedHttpClientOptions {
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()
+  }
+
+  /// Returns a shared reference to the heap allocator backing the custom `User-Agent`, or `None`
+  /// when unset or stored inline.
+  #[inline]
+  pub fn user_agent_allocator(&self) -> Option<&A> {
+    self.user_agent.as_ref().and_then(Utf8Bytes::allocator)
   }
 
   /// Applies default headers onto `target` without overwriting any header already present in
