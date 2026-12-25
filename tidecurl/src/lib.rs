@@ -29,6 +29,10 @@ mod tests {
   #[test]
   fn reexports_transport() {
     assert!(!crate::transport::VERSION.is_empty());
+    assert_eq!(
+      crate::transport::DEFAULT_USER_AGENT,
+      concat!("tidecurl/", env!("CARGO_PKG_VERSION"))
+    );
     let _: fn(&crate::transport::FailedResponse<()>) -> &() =
       crate::transport::FailedResponse::error;
   }

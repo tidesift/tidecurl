@@ -2,7 +2,9 @@ use ::http::{
   HeaderMap, HeaderValue,
   header::{CONTENT_TYPE, USER_AGENT},
 };
-use ureq::Agent;
+use ureq::{Agent, config::AutoHeaderValue};
+
+use crate::DEFAULT_USER_AGENT;
 
 use super::{
   HttpClientOptions, HttpOptionsError, RawHttpRequest, RawHttpResponse, ResolvedHttpClientOptions,
@@ -18,6 +20,7 @@ use super::{
 pub struct UreqTransport {
   agent: Agent,
   default_headers: Option<HeaderMap>,
+  suppress_agent_user_agent: bool,
 }
 
 impl Default for UreqTransport {
@@ -28,12 +31,19 @@ impl Default for UreqTransport {
 }
 
 impl UreqTransport {
-  /// Creates a [`UreqTransport`] using `ureq`'s default agent configuration and no default headers.
+  /// Creates a [`UreqTransport`] using [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) and no
+  /// additional default headers.
   #[inline]
   pub fn new() -> Self {
+    let agent = Agent::new_with_config(
+      Agent::config_builder()
+        .user_agent(DEFAULT_USER_AGENT)
+        .build(),
+    );
     Self {
-      agent: Agent::new_with_defaults(),
+      agent,
       default_headers: None,
+      suppress_agent_user_agent: false,
     }
   }
 
@@ -44,6 +54,7 @@ impl UreqTransport {
     Self {
       agent,
       default_headers: None,
+      suppress_agent_user_agent: false,
     }
   }
 
@@ -58,9 +69,16 @@ impl UreqTransport {
     let mut cfg = Agent::config_builder()
       .timeout_global(resolved.timeout())
       .timeout_connect(resolved.connect_timeout());
-    if let Some(user_agent) = resolved.user_agent() {
-      cfg = cfg.user_agent(user_agent.to_owned());
-    }
+    cfg = match resolved.default_headers().get(USER_AGENT) {
+      Some(value) => match value.to_str() {
+        Ok(ua) if !ua.is_empty() => cfg.user_agent(ua),
+        _ => cfg.user_agent(AutoHeaderValue::None),
+      },
+      None => match resolved.user_agent() {
+        Some(ua) => cfg.user_agent(ua),
+        None => cfg.user_agent(AutoHeaderValue::None),
+      },
+    };
     let agent = Agent::new_with_config(cfg.build());
     Self::from_resolved_with_agent(agent, resolved)
   }
@@ -85,10 +103,13 @@ impl UreqTransport {
     {
       headers.insert(USER_AGENT, val);
     }
+    let suppress_agent_user_agent =
+      resolved.user_agent().is_none() && !headers.contains_key(USER_AGENT);
     let default_headers = (!headers.is_empty()).then_some(headers);
     Self {
       agent,
       default_headers,
+      suppress_agent_user_agent,
     }
   }
 
@@ -102,6 +123,20 @@ impl UreqTransport {
   #[inline]
   pub const fn default_headers(&self) -> Option<&HeaderMap> {
     self.default_headers.as_ref()
+  }
+
+  fn run_request<B: ureq::AsSendBody>(
+    &self,
+    request: ::http::Request<B>,
+  ) -> Result<::http::Response<ureq::Body>, ureq::Error> {
+    let mut req_cfg = self
+      .agent
+      .configure_request(request)
+      .http_status_as_error(false);
+    if self.suppress_agent_user_agent {
+      req_cfg = req_cfg.user_agent(AutoHeaderValue::None);
+    }
+    self.agent.run(req_cfg.build())
   }
 }
 
@@ -132,20 +167,10 @@ impl SyncHttpTransport for UreqTransport {
 
     let resp = if body.is_none() {
       let http_req = builder.body(()).map_err(ureq::Error::Http)?;
-      let http_req = self
-        .agent
-        .configure_request(http_req)
-        .http_status_as_error(false)
-        .build();
-      self.agent.run(http_req)?
+      self.run_request(http_req)?
     } else {
       let http_req = builder.body(body.as_bytes()).map_err(ureq::Error::Http)?;
-      let http_req = self
-        .agent
-        .configure_request(http_req)
-        .http_status_as_error(false)
-        .build();
-      self.agent.run(http_req)?
+      self.run_request(http_req)?
     };
 
     let (resp_parts, mut resp_body) = resp.into_parts();
