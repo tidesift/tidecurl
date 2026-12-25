@@ -615,6 +615,9 @@ fn try_copy_vec_in<A: Allocator>(bytes: &[u8], alloc: A) -> Result<Vec<u8, A>, A
 }
 
 /// Serialized HTTP request body produced by a transport-blind REST operation.
+///
+/// `Debug` output prints only the variant kind and payload byte length so request bodies carrying
+/// credentials or secrets are not leaked to logs.
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 #[derive(View)]
@@ -637,9 +640,12 @@ impl<A: Allocator> fmt::Debug for EncodedBody<A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Empty => f.write_str("Empty"),
-      Self::Json(bytes) => f.debug_tuple("Json").field(bytes).finish(),
-      Self::Text(bytes) => f.debug_tuple("Text").field(bytes).finish(),
-      Self::FormUrlEncoded(bytes) => f.debug_tuple("FormUrlEncoded").field(bytes).finish(),
+      Self::Json(bytes) => f.debug_struct("Json").field("len", &bytes.len()).finish(),
+      Self::Text(bytes) => f.debug_struct("Text").field("len", &bytes.len()).finish(),
+      Self::FormUrlEncoded(bytes) => f
+        .debug_struct("FormUrlEncoded")
+        .field("len", &bytes.len())
+        .finish(),
     }
   }
 }
@@ -1146,6 +1152,9 @@ impl SerdeJson {
 
   /// Appends compact UTF-8 JSON bytes for `value` into a caller-supplied buffer backed by `alloc`.
   ///
+  /// If serialization fails partway through, `out` is truncated back to its original length so no
+  /// partial JSON remains in the buffer.
+  ///
   /// Requires the `std` feature because `serde_json::to_writer` writes through `std::io::Write`.
   #[cfg_attr(docsrs, doc(cfg(all(feature = "serde", feature = "std"))))]
   pub fn encode_into<T: Serialize + ?Sized, A: Allocator>(
@@ -1153,7 +1162,12 @@ impl SerdeJson {
     value: &T,
     out: &mut Vec<u8, A>,
   ) -> Result<(), JsonError> {
-    serde_json::to_writer(out, value).map_err(JsonError::from)
+    let original_len = out.len();
+    if let Err(err) = serde_json::to_writer(&mut *out, value) {
+      out.truncate(original_len);
+      return Err(JsonError::from(err));
+    }
+    Ok(())
   }
 }
 

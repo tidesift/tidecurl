@@ -27,13 +27,16 @@ pub fn parse_retry_after_secs(value: &str) -> Option<Duration> {
   value.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
-/// Growable power-of-two circular ring buffer backed by `Vec<(u64, u32), A>`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+type Entry = (u64, u32);
+
+/// Growable power-of-two circular ring buffer backed by `Vec<Entry, A>`.
 ///
 /// Replaces `VecDeque` so [`SlidingWindowBudget`] supports arbitrary `core::alloc::Allocator`
 /// implementations on stable Rust 1.100 without requiring unstable `allocator_ext` collections.
 #[cfg(any(feature = "std", feature = "alloc"))]
 struct EntryRing<A: Allocator> {
-  buf: Vec<(u64, u32), A>,
+  buf: Vec<Entry, A>,
   head: usize,
   len: usize,
 }
@@ -103,12 +106,12 @@ impl<A: Allocator> EntryRing<A> {
   }
 
   #[inline]
-  fn front(&self) -> Option<&(u64, u32)> {
+  fn front(&self) -> Option<&Entry> {
     (self.len > 0).then(|| &self.buf[self.head])
   }
 
   #[inline]
-  fn pop_front(&mut self) -> Option<(u64, u32)> {
+  fn pop_front(&mut self) -> Option<Entry> {
     if self.len == 0 {
       return None;
     }
@@ -137,7 +140,7 @@ impl<A: Allocator> EntryRing<A> {
     }
   }
 
-  fn push_back(&mut self, value: (u64, u32)) {
+  fn push_back(&mut self, value: Entry) {
     if self.len == self.buf.len() {
       self.grow();
     }
@@ -146,7 +149,7 @@ impl<A: Allocator> EntryRing<A> {
     self.len += 1;
   }
 
-  fn push_front(&mut self, value: (u64, u32)) {
+  fn push_front(&mut self, value: Entry) {
     if self.len == self.buf.len() {
       self.grow();
     }
@@ -162,7 +165,7 @@ impl<A: Allocator> EntryRing<A> {
   }
 
   #[inline]
-  fn slices(&self) -> (&[(u64, u32)], &[(u64, u32)]) {
+  fn slices(&self) -> (&[Entry], &[Entry]) {
     if self.len == 0 {
       return (&[], &[]);
     }
@@ -174,7 +177,7 @@ impl<A: Allocator> EntryRing<A> {
   }
 
   #[inline]
-  fn iter(&self) -> impl Iterator<Item = &(u64, u32)> {
+  fn iter(&self) -> impl Iterator<Item = &Entry> {
     let (first, second) = self.slices();
     first.iter().chain(second.iter())
   }
@@ -274,6 +277,11 @@ impl SlidingWindowBudget {
 
   /// Creates a new [`SlidingWindowBudget`] with `config` and pre-allocated ring capacity for at
   /// least `capacity` entries.
+  ///
+  /// Because every recorded entry weighs at least `1`, pre-allocating
+  /// `config.max_weight() as usize` slots is enough forever (unless
+  /// [`set_max_weight`](Self::set_max_weight) raises the limit), so callers that must not allocate
+  /// later will never trigger ring growth.
   #[inline]
   pub fn with_capacity(config: SlidingWindowConfig, capacity: usize) -> Self {
     Self::with_capacity_in(config, capacity, Global)
@@ -296,6 +304,11 @@ impl<A: Allocator> SlidingWindowBudget<A> {
 
   /// Creates a [`SlidingWindowBudget`] in `alloc` pre-allocated for at least `capacity` entries
   /// (rounded up to a power of two).
+  ///
+  /// Because every recorded entry weighs at least `1`, pre-allocating
+  /// `config.max_weight() as usize` slots is enough forever (unless
+  /// [`set_max_weight`](Self::set_max_weight) raises the limit), so callers that must not allocate
+  /// later will never trigger ring growth.
   #[inline]
   pub fn with_capacity_in(config: SlidingWindowConfig, capacity: usize, alloc: A) -> Self {
     Self {
@@ -308,6 +321,11 @@ impl<A: Allocator> SlidingWindowBudget<A> {
 
   /// Fallibly creates a [`SlidingWindowBudget`] in `alloc` pre-allocated for at least `capacity`
   /// entries.
+  ///
+  /// Because every recorded entry weighs at least `1`, pre-allocating
+  /// `config.max_weight() as usize` slots is enough forever (unless
+  /// [`set_max_weight`](Self::set_max_weight) raises the limit), so callers that must not allocate
+  /// later will never trigger ring growth.
   ///
   /// # Errors
   ///
@@ -501,5 +519,61 @@ impl<A: Allocator> SlidingWindowBudget<A> {
     self.entries.clear();
     self.used_weight = 0;
     self.blocked_until_ms = None;
+  }
+}
+
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
+mod ring_tests {
+  use std::{alloc::Global, collections::VecDeque};
+
+  use super::EntryRing;
+
+  #[test]
+  fn entry_ring_matches_vec_deque_under_random_operations() {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed
+    };
+
+    for init_cap in [0_usize, 1, 8] {
+      let mut ring = EntryRing::with_capacity_in(init_cap, Global);
+      let mut deque = VecDeque::with_capacity(init_cap);
+
+      for step in 0..4_000_u64 {
+        let op = next_u64() % 100;
+        let entry = (
+          step.wrapping_mul(17) ^ (next_u64() & 0xffff),
+          (step as u32) + 1,
+        );
+        match op {
+          0..=39 => {
+            ring.push_back(entry);
+            deque.push_back(entry);
+          }
+          40..=64 => {
+            ring.push_front(entry);
+            deque.push_front(entry);
+          }
+          65..=97 => {
+            assert_eq!(ring.pop_front(), deque.pop_front());
+          }
+          _ => {
+            ring.clear();
+            deque.clear();
+          }
+        }
+
+        assert_eq!(ring.len, deque.len());
+        assert_eq!(ring.len == 0, deque.is_empty());
+        assert_eq!(ring.front(), deque.front());
+        let (first, second) = ring.slices();
+        assert_eq!(first.len() + second.len(), deque.len());
+        assert!(first.iter().chain(second.iter()).eq(deque.iter()));
+        assert!(ring.iter().eq(deque.iter()));
+      }
+    }
   }
 }

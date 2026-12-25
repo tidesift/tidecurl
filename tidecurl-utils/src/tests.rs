@@ -1577,6 +1577,25 @@ fn custom_allocator_json_error_and_serde_json() {
     let mut out = std::vec::Vec::new_in(System);
     SerdeJson.encode_into(&p, &mut out).unwrap();
     assert_eq!(out.as_slice(), encoded.as_slice());
+
+    // Failed serialization must truncate `out` back to its original length.
+    struct FailingAfterFirstField;
+    impl serde::Serialize for FailingAfterFirstField {
+      fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeStruct as _};
+        let mut st = serializer.serialize_struct("FailingAfterFirstField", 2)?;
+        st.serialize_field("ok", &1_u8)?;
+        Err(S::Error::custom("injected serialization failure"))
+      }
+    }
+
+    let mut prefixed = std::vec::Vec::new_in(System);
+    prefixed.extend_from_slice(b"prefix:");
+    let err = SerdeJson
+      .encode_into(&FailingAfterFirstField, &mut prefixed)
+      .unwrap_err();
+    assert!(err.message().contains("injected serialization failure"));
+    assert_eq!(prefixed.as_slice(), b"prefix:");
   }
 }
 
@@ -1612,6 +1631,10 @@ fn custom_allocator_hex_helpers() {
 }
 
 #[cfg(all(feature = "base64", any(feature = "std", feature = "alloc")))]
+#[cfg_attr(
+  all(miri, target_arch = "aarch64"),
+  ignore = "base64-simd uses an aarch64 NEON intrinsic unsupported by Miri for >=48-byte inputs"
+)]
 #[test]
 fn custom_allocator_base64_helpers() {
   use std::alloc::System;
@@ -1627,4 +1650,49 @@ fn custom_allocator_base64_helpers() {
     base64::decode_in(Base64Alphabet::Standard, "!!!!", System),
     Err(Base64Error::InvalidEncoding)
   );
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn encoded_body_debug_hides_payload_bytes() {
+  use crate::EncodedBody;
+
+  let secret = "do-not-print-me";
+  let secret_bytes_dbg = std::format!("{:?}", secret.as_bytes());
+  let secret_prefix_nums = "100, 111, 45";
+
+  let bodies = [
+    (
+      "Json",
+      EncodedBody::Json(std::format!(r#"{{"token":"{secret}"}}"#).into_bytes()),
+    ),
+    (
+      "Text",
+      EncodedBody::Text(std::format!("token={secret}").into_bytes()),
+    ),
+    (
+      "FormUrlEncoded",
+      EncodedBody::FormUrlEncoded(std::format!("auth={secret}").into_bytes()),
+    ),
+  ];
+
+  for (kind, body) in bodies {
+    let dbg = std::format!("{body:?}");
+    assert!(dbg.contains(kind), "expected variant {kind} in {dbg}");
+    assert!(
+      dbg.contains(&std::format!("len: {}", body.len())),
+      "expected byte length in {dbg}"
+    );
+    assert!(!dbg.contains(secret), "secret text leaked in {dbg}");
+    assert!(
+      !dbg.contains(&secret_bytes_dbg),
+      "secret byte list leaked in {dbg}"
+    );
+    assert!(
+      !dbg.contains(secret_prefix_nums),
+      "secret byte numbers leaked in {dbg}"
+    );
+  }
+
+  assert_eq!(std::format!("{:?}", EncodedBody::empty()), "Empty");
 }
