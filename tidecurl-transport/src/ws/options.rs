@@ -1,4 +1,5 @@
-use core::{fmt, time::Duration};
+use core::{alloc::Allocator, fmt, time::Duration};
+use std::alloc::Global;
 
 use ::http::{
   HeaderMap, HeaderName, HeaderValue,
@@ -199,18 +200,50 @@ impl ReconnectPolicy {
 ///
 /// Redacts the raw WebSocket URL in `Debug` output so API keys embedded in query strings or paths
 /// are never leaked into diagnostic logs.
-#[derive(Clone, PartialEq, Eq)]
-pub struct WsConnectOptions {
-  url: Utf8Bytes,
+///
+/// The URL and optional `User-Agent` allocate through `A`. `default_headers` uses `http::HeaderMap`,
+/// which allocates on `Global` once headers are inserted (an empty `HeaderMap` does not allocate).
+pub struct WsConnectOptions<A: Allocator = Global> {
+  url: Utf8Bytes<A>,
   default_headers: HeaderMap,
   connect_timeout: Option<Duration>,
   read_timeout: Option<Duration>,
-  user_agent: Option<Utf8Bytes>,
+  user_agent: Option<Utf8Bytes<A>>,
   reconnect: ReconnectPolicy,
   event_buffer: usize,
+  alloc: A,
 }
 
-impl fmt::Debug for WsConnectOptions {
+impl<A: Allocator + Clone> Clone for WsConnectOptions<A> {
+  fn clone(&self) -> Self {
+    Self {
+      url: self.url.clone(),
+      default_headers: self.default_headers.clone(),
+      connect_timeout: self.connect_timeout,
+      read_timeout: self.read_timeout,
+      user_agent: self.user_agent.clone(),
+      reconnect: self.reconnect,
+      event_buffer: self.event_buffer,
+      alloc: self.alloc.clone(),
+    }
+  }
+}
+
+impl<A: Allocator> PartialEq for WsConnectOptions<A> {
+  fn eq(&self, other: &Self) -> bool {
+    self.url == other.url
+      && self.default_headers == other.default_headers
+      && self.connect_timeout == other.connect_timeout
+      && self.read_timeout == other.read_timeout
+      && self.user_agent == other.user_agent
+      && self.reconnect == other.reconnect
+      && self.event_buffer == other.event_buffer
+  }
+}
+
+impl<A: Allocator> Eq for WsConnectOptions<A> {}
+
+impl<A: Allocator> fmt::Debug for WsConnectOptions<A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("WsConnectOptions")
       .field("url_len", &self.url.len())
@@ -230,27 +263,61 @@ impl WsConnectOptions {
   /// [`resolve`](Self::resolve) is called.
   #[inline]
   pub fn new(url: impl AsRef<str>) -> Self {
-    Self::from_utf8(Utf8Bytes::copy_from_str(url.as_ref()))
+    Self::new_in(url, Global)
   }
 
   /// Creates WebSocket connection options from an already validated [`ValidatedEndpoint`],
   /// starting with [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT).
   #[inline]
   pub fn from_endpoint(endpoint: ValidatedEndpoint) -> Self {
-    Self::from_utf8(endpoint.into_utf8_bytes())
+    Self::from_endpoint_in(endpoint, Global)
+  }
+}
+
+impl<A: Allocator> WsConnectOptions<A> {
+  /// Creates WebSocket connection options targeting `url`, starting with
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) and allocating string storage in `alloc`.
+  #[inline]
+  pub fn new_in(url: impl AsRef<str>, alloc: A) -> Self
+  where
+    A: Clone,
+  {
+    let url = Utf8Bytes::copy_from_str_in(url.as_ref(), alloc.clone());
+    Self::from_utf8_in(url, alloc)
+  }
+
+  /// Creates WebSocket connection options from an already validated [`ValidatedEndpoint`] without
+  /// copying its URL buffer, starting with [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) and
+  /// using `alloc` for subsequent string updates.
+  #[inline]
+  pub fn from_endpoint_in(endpoint: ValidatedEndpoint<A>, alloc: A) -> Self
+  where
+    A: Clone,
+  {
+    Self::from_utf8_in(endpoint.into_utf8_bytes(), alloc)
   }
 
   #[inline]
-  fn from_utf8(url: Utf8Bytes) -> Self {
+  fn from_utf8_in(url: Utf8Bytes<A>, alloc: A) -> Self
+  where
+    A: Clone,
+  {
     Self {
       url,
       default_headers: HeaderMap::new(),
       connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
       read_timeout: None,
-      user_agent: Some(Utf8Bytes::from_static(DEFAULT_USER_AGENT)),
+      user_agent: Some(Utf8Bytes::from_static_in(DEFAULT_USER_AGENT, alloc.clone())),
       reconnect: ReconnectPolicy::disabled(),
       event_buffer: DEFAULT_EVENT_BUFFER,
+      alloc,
     }
+  }
+
+  /// Returns a shared reference to the allocator used for owned string storage.
+  #[inline]
+  pub const fn allocator(&self) -> &A {
+    &self.alloc
   }
 
   /// Returns the configured raw WebSocket URL string.
@@ -259,11 +326,23 @@ impl WsConnectOptions {
     self.url.as_str()
   }
 
-  /// Replaces the target WebSocket URL string.
+  /// Replaces the target WebSocket URL string, allocating in `self`'s allocator.
   #[must_use]
   #[inline]
-  pub fn with_url(mut self, url: impl AsRef<str>) -> Self {
-    self.url = Utf8Bytes::copy_from_str(url.as_ref());
+  pub fn with_url(mut self, url: impl AsRef<str>) -> Self
+  where
+    A: Clone,
+  {
+    self.url = Utf8Bytes::copy_from_str_in(url.as_ref(), self.alloc.clone());
+    self
+  }
+
+  /// Replaces the target WebSocket URL from an already-allocated [`Utf8Bytes`] handle without
+  /// copying.
+  #[must_use]
+  #[inline]
+  pub fn with_url_utf8(mut self, url: Utf8Bytes<A>) -> Self {
+    self.url = url;
     self
   }
 
@@ -280,6 +359,10 @@ impl WsConnectOptions {
   }
 
   /// Inserts a typed HTTP header on the WebSocket upgrade handshake request.
+  ///
+  /// [`http::HeaderMap`](::http::HeaderMap) hides only values marked sensitive in `Debug` output,
+  /// so any header carrying a key or secret should be marked with [`HeaderValue::set_sensitive`]
+  /// (or inserted via [`Self::try_with_sensitive_header`]).
   #[must_use]
   #[inline]
   pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
@@ -380,11 +463,27 @@ impl WsConnectOptions {
     self.user_agent.as_deref()
   }
 
-  /// Sets the `User-Agent` header on the WebSocket upgrade handshake.
+  /// Sets the `User-Agent` header on the WebSocket upgrade handshake, allocated in `self`'s
+  /// allocator.
   #[must_use]
   #[inline]
-  pub fn with_user_agent(mut self, user_agent: impl AsRef<str>) -> Self {
-    self.user_agent = Some(Utf8Bytes::copy_from_str(user_agent.as_ref()));
+  pub fn with_user_agent(mut self, user_agent: impl AsRef<str>) -> Self
+  where
+    A: Clone,
+  {
+    self.user_agent = Some(Utf8Bytes::copy_from_str_in(
+      user_agent.as_ref(),
+      self.alloc.clone(),
+    ));
+    self
+  }
+
+  /// Sets a custom `User-Agent` string from an already-allocated [`Utf8Bytes`] handle without
+  /// copying.
+  #[must_use]
+  #[inline]
+  pub fn with_user_agent_utf8(mut self, user_agent: Utf8Bytes<A>) -> Self {
+    self.user_agent = Some(user_agent);
     self
   }
 
@@ -425,8 +524,25 @@ impl WsConnectOptions {
     self
   }
 
-  /// Validates all fields and produces an immutable [`ResolvedWsConnectOptions`].
-  pub fn resolve(&self) -> Result<ResolvedWsConnectOptions, WsOptionsError> {
+  /// Validates all fields and produces an immutable [`ResolvedWsConnectOptions`] in `self`'s
+  /// allocator.
+  #[inline]
+  pub fn resolve(&self) -> Result<ResolvedWsConnectOptions<A>, WsOptionsError>
+  where
+    A: Clone,
+  {
+    self.resolve_in(self.alloc.clone())
+  }
+
+  /// Validates all fields and produces an immutable [`ResolvedWsConnectOptions`] allocating the
+  /// validated endpoint and optional `User-Agent` in `alloc`.
+  ///
+  /// Note: validating a non-`None` `User-Agent` invokes `http::HeaderValue::from_str`, which
+  /// temporarily allocates on `Global` inside the `http` crate.
+  pub fn resolve_in<B: Allocator + Clone>(
+    &self,
+    alloc: B,
+  ) -> Result<ResolvedWsConnectOptions<B>, WsOptionsError> {
     if matches!(self.connect_timeout, Some(d) if d.is_zero()) {
       return Err(WsOptionsError::ZeroTimeout(WsTimeoutField::Connect));
     }
@@ -440,7 +556,7 @@ impl WsConnectOptions {
           return Err(WsOptionsError::EmptyUserAgent);
         }
         HeaderValue::from_str(trimmed)?;
-        Some(Utf8Bytes::copy_from_str(trimmed))
+        Some(Utf8Bytes::copy_from_str_in(trimmed, alloc.clone()))
       }
       None => None,
     };
@@ -448,7 +564,7 @@ impl WsConnectOptions {
       return Err(WsOptionsError::ZeroEventBuffer);
     }
 
-    let endpoint = ValidatedEndpoint::parse_ws(self.url.as_str())?;
+    let endpoint = ValidatedEndpoint::parse_ws_in(self.url.as_str(), alloc)?;
 
     Ok(ResolvedWsConnectOptions {
       endpoint,
@@ -463,21 +579,62 @@ impl WsConnectOptions {
 }
 
 /// Validated, immutable WebSocket connection options produced by [`WsConnectOptions::resolve`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedWsConnectOptions {
-  endpoint: ValidatedEndpoint,
+pub struct ResolvedWsConnectOptions<A: Allocator = Global> {
+  endpoint: ValidatedEndpoint<A>,
   default_headers: HeaderMap,
   connect_timeout: Option<Duration>,
   read_timeout: Option<Duration>,
-  user_agent: Option<Utf8Bytes>,
+  user_agent: Option<Utf8Bytes<A>>,
   reconnect: ReconnectPolicy,
   event_buffer: usize,
 }
 
-impl ResolvedWsConnectOptions {
+impl<A: Allocator> fmt::Debug for ResolvedWsConnectOptions<A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ResolvedWsConnectOptions")
+      .field("endpoint", &self.endpoint)
+      .field("default_headers", &self.default_headers)
+      .field("connect_timeout", &self.connect_timeout)
+      .field("read_timeout", &self.read_timeout)
+      .field("user_agent", &self.user_agent)
+      .field("reconnect", &self.reconnect)
+      .field("event_buffer", &self.event_buffer)
+      .finish()
+  }
+}
+
+impl<A: Allocator> Clone for ResolvedWsConnectOptions<A> {
+  fn clone(&self) -> Self {
+    Self {
+      endpoint: self.endpoint.clone(),
+      default_headers: self.default_headers.clone(),
+      connect_timeout: self.connect_timeout,
+      read_timeout: self.read_timeout,
+      user_agent: self.user_agent.clone(),
+      reconnect: self.reconnect,
+      event_buffer: self.event_buffer,
+    }
+  }
+}
+
+impl<A: Allocator> PartialEq for ResolvedWsConnectOptions<A> {
+  fn eq(&self, other: &Self) -> bool {
+    self.endpoint == other.endpoint
+      && self.default_headers == other.default_headers
+      && self.connect_timeout == other.connect_timeout
+      && self.read_timeout == other.read_timeout
+      && self.user_agent == other.user_agent
+      && self.reconnect == other.reconnect
+      && self.event_buffer == other.event_buffer
+  }
+}
+
+impl<A: Allocator> Eq for ResolvedWsConnectOptions<A> {}
+
+impl<A: Allocator> ResolvedWsConnectOptions<A> {
   /// Returns the validated WebSocket [`ValidatedEndpoint`] (`ws://` or `wss://`).
   #[inline]
-  pub const fn endpoint(&self) -> &ValidatedEndpoint {
+  pub const fn endpoint(&self) -> &ValidatedEndpoint<A> {
     &self.endpoint
   }
 

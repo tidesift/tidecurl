@@ -1,24 +1,177 @@
-use core::{future::Future, pin::Pin, time::Duration};
+use core::{
+  alloc::{AllocError, Allocator},
+  fmt,
+  future::Future,
+  hash::{Hash, Hasher},
+  pin::Pin,
+  time::Duration,
+};
+use std::alloc::Global;
 
+use packvec::{Bytes, Utf8Bytes};
 use vitrina::View;
 
 use super::ResolvedWsConnectOptions;
 
 /// Transport-agnostic WebSocket frame exchanged between venue clients and a backing transport
 /// (`tungstenite`, `tokio-tungstenite`, future `fulmar-ws`, or test mocks).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, View)]
+///
+/// All payload variants store compact [`packvec`] handles ([`Utf8Bytes`] for text and [`Bytes`] for
+/// binary and control frames) so short frames stay inline and larger frames allocate through `A`.
+///
+/// `Debug` output prints only the frame kind and payload byte length so authentication frames or
+/// private payloads are never leaked to logs.
+///
+/// [`SyncWsTransport`] and [`AsyncWsTransport`] currently take and return `WsFrame<Global>`; those
+/// traits can gain a defaulted allocator parameter in a future release without breaking callers.
+#[derive(View)]
 #[view(is(attrs(inline)), unwrap(attrs(inline)), try_unwrap(attrs(inline)))]
-pub enum WsFrame {
+pub enum WsFrame<A: Allocator = Global> {
   /// UTF-8 text message frame.
-  Text(String),
+  Text(Utf8Bytes<A>),
   /// Binary message frame.
-  Binary(Vec<u8>),
+  Binary(Bytes<A>),
   /// RFC 6455 Ping control frame.
-  Ping(Vec<u8>),
+  Ping(Bytes<A>),
   /// RFC 6455 Pong control frame.
-  Pong(Vec<u8>),
+  Pong(Bytes<A>),
   /// RFC 6455 Close control frame.
   Close,
+}
+
+impl<A: Allocator> fmt::Debug for WsFrame<A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Text(text) => f.debug_struct("Text").field("len", &text.len()).finish(),
+      Self::Binary(bytes) => f.debug_struct("Binary").field("len", &bytes.len()).finish(),
+      Self::Ping(bytes) => f.debug_struct("Ping").field("len", &bytes.len()).finish(),
+      Self::Pong(bytes) => f.debug_struct("Pong").field("len", &bytes.len()).finish(),
+      Self::Close => f.write_str("Close"),
+    }
+  }
+}
+
+impl<A: Allocator> Clone for WsFrame<A> {
+  fn clone(&self) -> Self {
+    match self {
+      Self::Text(text) => Self::Text(text.clone()),
+      Self::Binary(bytes) => Self::Binary(bytes.clone()),
+      Self::Ping(bytes) => Self::Ping(bytes.clone()),
+      Self::Pong(bytes) => Self::Pong(bytes.clone()),
+      Self::Close => Self::Close,
+    }
+  }
+}
+
+impl<A: Allocator> PartialEq for WsFrame<A> {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Text(a), Self::Text(b)) => a == b,
+      (Self::Binary(a), Self::Binary(b))
+      | (Self::Ping(a), Self::Ping(b))
+      | (Self::Pong(a), Self::Pong(b)) => a.as_slice() == b.as_slice(),
+      (Self::Close, Self::Close) => true,
+      _ => false,
+    }
+  }
+}
+
+impl<A: Allocator> Eq for WsFrame<A> {}
+
+impl<A: Allocator> Hash for WsFrame<A> {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    core::mem::discriminant(self).hash(state);
+    match self {
+      Self::Text(text) => text.hash(state),
+      Self::Binary(bytes) | Self::Ping(bytes) | Self::Pong(bytes) => bytes.as_slice().hash(state),
+      Self::Close => {}
+    }
+  }
+}
+
+impl<A: Allocator> WsFrame<A> {
+  /// Constructs a [`Self::Text`] frame by copying `text` into `alloc`.
+  #[inline]
+  pub fn text_in(text: &str, alloc: A) -> Self {
+    Self::Text(Utf8Bytes::copy_from_str_in(text, alloc))
+  }
+
+  /// Fallibly constructs a [`Self::Text`] frame by copying `text` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_text_in(text: &str, alloc: A) -> Result<Self, AllocError> {
+    Utf8Bytes::try_copy_from_str_in(text, alloc)
+      .map(Self::Text)
+      .map_err(|_| AllocError)
+  }
+
+  /// Constructs a [`Self::Binary`] frame by copying `bytes` into `alloc`.
+  #[inline]
+  pub fn binary_in(bytes: &[u8], alloc: A) -> Self {
+    Self::Binary(Bytes::copy_from_slice_in(bytes, alloc))
+  }
+
+  /// Fallibly constructs a [`Self::Binary`] frame by copying `bytes` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_binary_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
+    Bytes::try_copy_from_slice_in(bytes, alloc)
+      .map(Self::Binary)
+      .map_err(|_| AllocError)
+  }
+
+  /// Constructs a [`Self::Ping`] frame by copying `bytes` into `alloc`.
+  #[inline]
+  pub fn ping_in(bytes: &[u8], alloc: A) -> Self {
+    Self::Ping(Bytes::copy_from_slice_in(bytes, alloc))
+  }
+
+  /// Fallibly constructs a [`Self::Ping`] frame by copying `bytes` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_ping_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
+    Bytes::try_copy_from_slice_in(bytes, alloc)
+      .map(Self::Ping)
+      .map_err(|_| AllocError)
+  }
+
+  /// Constructs a [`Self::Pong`] frame by copying `bytes` into `alloc`.
+  #[inline]
+  pub fn pong_in(bytes: &[u8], alloc: A) -> Self {
+    Self::Pong(Bytes::copy_from_slice_in(bytes, alloc))
+  }
+
+  /// Fallibly constructs a [`Self::Pong`] frame by copying `bytes` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_pong_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
+    Bytes::try_copy_from_slice_in(bytes, alloc)
+      .map(Self::Pong)
+      .map_err(|_| AllocError)
+  }
+
+  /// Returns a shared reference to the heap allocator backing the frame payload, or `None` when
+  /// the payload is stored inline, static, empty, or [`Self::Close`].
+  #[inline]
+  pub fn allocator(&self) -> Option<&A> {
+    match self {
+      Self::Text(text) => text.allocator(),
+      Self::Binary(bytes) | Self::Ping(bytes) | Self::Pong(bytes) => bytes.allocator(),
+      Self::Close => None,
+    }
+  }
 }
 
 /// Synchronous WebSocket transport abstraction consumed by blocking venue WebSocket clients.

@@ -1,4 +1,5 @@
-use core::mem::take;
+use core::{alloc::Allocator, mem::take};
+use std::alloc::Global;
 
 use ::http::{
   HeaderMap, HeaderValue,
@@ -58,13 +59,17 @@ impl ReqwestTransport {
   }
 
   /// Validates `options` and constructs a configured [`ReqwestTransport`].
-  pub fn from_options(options: &HttpClientOptions) -> Result<Self, HttpOptionsError> {
-    let resolved = options.resolve()?;
+  pub fn from_options<A: Allocator>(
+    options: &HttpClientOptions<A>,
+  ) -> Result<Self, HttpOptionsError> {
+    let resolved = options.resolve_in(Global)?;
     Self::from_resolved(&resolved)
   }
 
   /// Constructs a [`ReqwestTransport`] from already validated [`ResolvedHttpClientOptions`].
-  pub fn from_resolved(resolved: &ResolvedHttpClientOptions) -> Result<Self, HttpOptionsError> {
+  pub fn from_resolved<A: Allocator>(
+    resolved: &ResolvedHttpClientOptions<A>,
+  ) -> Result<Self, HttpOptionsError> {
     let mut builder = Client::builder();
     if let Some(timeout) = resolved.timeout() {
       builder = builder.timeout(timeout);
@@ -83,17 +88,30 @@ impl ReqwestTransport {
 
   /// Validates `options` and constructs a [`ReqwestTransport`] reusing a caller-supplied
   /// [`reqwest::Client`].
-  pub fn from_options_with_client(
+  ///
+  /// Outgoing requests send the `User-Agent` from `options` (`tidecurl/<version>` unless changed)
+  /// in place of any `User-Agent` configured on `client`. Callers that want to keep their own
+  /// value should pass it with [`HttpClientOptions::with_user_agent`]; [`Self::with_client`]
+  /// leaves `client`'s configuration unchanged.
+  pub fn from_options_with_client<A: Allocator>(
     client: Client,
-    options: &HttpClientOptions,
+    options: &HttpClientOptions<A>,
   ) -> Result<Self, HttpOptionsError> {
-    let resolved = options.resolve()?;
+    let resolved = options.resolve_in(Global)?;
     Ok(Self::from_resolved_with_client(client, &resolved))
   }
 
   /// Constructs a [`ReqwestTransport`] from a caller-supplied [`reqwest::Client`] and already
   /// validated [`ResolvedHttpClientOptions`].
-  pub fn from_resolved_with_client(client: Client, resolved: &ResolvedHttpClientOptions) -> Self {
+  ///
+  /// Outgoing requests send the `User-Agent` from `resolved` (`tidecurl/<version>` unless changed)
+  /// in place of any `User-Agent` configured on `client`. Callers that want to keep their own
+  /// value should pass it with [`HttpClientOptions::with_user_agent`]; [`Self::with_client`]
+  /// leaves `client`'s configuration unchanged.
+  pub fn from_resolved_with_client<A: Allocator>(
+    client: Client,
+    resolved: &ResolvedHttpClientOptions<A>,
+  ) -> Self {
     let mut headers = resolved.default_headers().clone();
     if let Some(ua) = resolved.user_agent()
       && !headers.contains_key(USER_AGENT)

@@ -192,7 +192,7 @@ fn query_builder_body_and_http_status_error() {
     "/v1/orders?client_order_id=bot%3Aord-1&instrument=BTC%2FUSDC&limit=50&reduce_only=true&start=-10&nonce=42"
   );
 
-  let empty_body = EncodedBody::Empty;
+  let empty_body = EncodedBody::empty();
   assert!(empty_body.is_empty());
   assert!(empty_body.is_none());
   assert_eq!(empty_body.content_type(), None);
@@ -632,8 +632,8 @@ fn query_builder_body_and_http_status_error_extended() {
   );
 
   assert_eq!(EncodedBody::default(), EncodedBody::Empty);
-  assert_eq!(EncodedBody::Empty.len(), 0);
-  assert_eq!(EncodedBody::Empty.as_bytes(), b"");
+  assert_eq!(EncodedBody::empty().len(), 0);
+  assert_eq!(EncodedBody::empty().as_bytes(), b"");
 
   let text = EncodedBody::Text(std::vec![b'o', b'k']);
   assert_eq!(text.content_type(), Some(CONTENT_TYPE_TEXT_PLAIN));
@@ -1308,4 +1308,391 @@ fn base64_helpers_all_alphabets_and_errors() {
       Err(Base64Error::InvalidEncoding)
     );
   }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn custom_allocator_sliding_window_ring_wrap_grow_and_equality() {
+  use std::alloc::System;
+
+  use crate::{AllocError, SlidingWindowBudget};
+
+  let cfg = SlidingWindowConfig::new(100, 1_000);
+  assert_eq!(
+    SlidingWindowBudget::try_with_capacity_in(cfg, usize::MAX, System).unwrap_err(),
+    AllocError
+  );
+
+  // Zero capacity starts unallocated and grows on demand.
+  let mut zero_cap = SlidingWindowBudget::try_with_capacity_in(cfg, 0, System).unwrap();
+  assert_eq!(zero_cap.capacity(), 0);
+  let _ = zero_cap.allocator();
+  assert!(zero_cap.try_acquire(100, 1).is_ok());
+  assert!(zero_cap.capacity() >= 8);
+
+  // Capacity 1 forces wrap-around, front push, and linearization across multiple grows using a
+  // non-Clone `&mut System` allocator.
+  let mut sys = System;
+  let mut wrapped = SlidingWindowBudget::with_capacity_in(cfg, 1, &mut sys);
+  assert_eq!(wrapped.capacity(), 1);
+  assert!(wrapped.try_acquire(100, 5).is_ok());
+  assert!(wrapped.try_acquire(200, 5).is_ok());
+  // Advance head past 0 by pruning the first entry.
+  assert_eq!(wrapped.used(1_150), 5);
+  // Push enough entries to wrap around and trigger grow() with head > 0.
+  for step in 0..12_u64 {
+    assert!(wrapped.try_acquire(1_200 + step * 10, 2).is_ok());
+  }
+  // Force push_front via server reconciliation with an earlier synthetic timestamp.
+  wrapped.reconcile_server_remaining(1_350, 50, Some(2_100));
+  assert_eq!(wrapped.used(1_350), 50);
+  assert!(std::format!("{wrapped:?}").contains("SlidingWindowBudget"));
+
+  // Two budgets with identical logical entries at different ring offsets compare equal.
+  let mut a = SlidingWindowBudget::with_capacity_in(cfg, 4, &System);
+  let mut b = SlidingWindowBudget::with_capacity_in(cfg, 8, &System);
+  assert!(a.try_acquire(100, 3).is_ok());
+  assert!(a.try_acquire(200, 4).is_ok());
+  assert_eq!(a.used(1_150), 4);
+  assert!(a.try_acquire(1_160, 5).is_ok());
+
+  assert!(b.try_acquire(200, 4).is_ok());
+  assert!(b.try_acquire(1_160, 5).is_ok());
+  assert_eq!(a, b);
+  assert_eq!(a.clone(), b);
+
+  // Global with_capacity helper.
+  let global_cap = SlidingWindowBudget::with_capacity(cfg, 16);
+  assert_eq!(global_cap.capacity(), 16);
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn custom_allocator_subscription_book_query_body_and_status() {
+  use std::alloc::System;
+
+  use crate::{
+    EncodedBody, HttpStatusError, L2Book, QueryBuilder, SubscriptionSet, Utf8Bytes,
+    http::{encode_path_segment_in, percent_encode_unreserved_in},
+  };
+
+  // SubscriptionSet with System and &System.
+  let mut subs = SubscriptionSet::with_capacity_in(4, &System);
+  let _ = subs.allocator();
+  assert!(subs.add_desired("book:BTC"));
+  assert!(subs.add_desired("trades:ETH"));
+  assert!(subs.mark_confirmed("book:BTC"));
+  assert_eq!(subs.clone(), subs);
+  assert!(std::format!("{subs:?}").contains("SubscriptionSet"));
+  let empty_subs: SubscriptionSet<&str, System> = SubscriptionSet::new_in(System);
+  assert!(empty_subs.desired().is_empty());
+  let try_subs: SubscriptionSet<&str, System> =
+    SubscriptionSet::try_with_capacity_in(4, System).unwrap();
+  assert!(try_subs.confirmed().is_empty());
+  let global_subs: SubscriptionSet<&str> = SubscriptionSet::with_capacity(4);
+  assert!(global_subs.desired().is_empty());
+
+  // L2Book top_*_in and top_*_into with System and &mut System.
+  let mut book: L2Book<u64, u64> = L2Book::new();
+  book.replace_snapshot([(100, 1), (102, 2), (101, 3)], [(105, 4), (103, 5)], |&s| {
+    s > 0
+  });
+  let top_b = book.top_bids_in(2, System);
+  assert_eq!(top_b.as_slice(), &[(102, 2), (101, 3)]);
+  let mut sys = System;
+  let mut out_asks = std::vec::Vec::with_capacity_in(4, &mut sys);
+  book.top_asks_into(2, &mut out_asks);
+  assert_eq!(out_asks.as_slice(), &[(103, 5), (105, 4)]);
+
+  // QueryBuilder with System, &System, and &mut System (non-Clone).
+  let mut qb = QueryBuilder::try_with_capacity_in(32, &System).unwrap();
+  let _ = qb.allocator();
+  qb.push_str("symbol", "BTC/USDC")
+    .push_display("tag", "bot:ord 1")
+    .push_raw_value("raw", "a%2Fb")
+    .push_i64("offset", -5)
+    .push_u64("nonce", 99)
+    .push_u16("limit", 25)
+    .push_bool("reduce_only", true);
+  assert_eq!(qb.clone(), qb);
+  assert!(std::format!("{qb:?}").contains("QueryBuilder"));
+  let finished = qb.clone().finish_utf8("/v1/orders");
+  assert_eq!(
+    finished.as_str(),
+    "/v1/orders?symbol=BTC%2FUSDC&tag=bot%3Aord%201&raw=a%2Fb&offset=-5&nonce=99&limit=25&reduce_only=true"
+  );
+  let frozen_query = qb.into_utf8_bytes();
+  assert!(frozen_query.as_str().starts_with("symbol=BTC%2FUSDC"));
+
+  let mut sys2 = System;
+  let mut nc_qb = QueryBuilder::new_in(&mut sys2);
+  nc_qb.push_str("k", "v 1");
+  assert_eq!(nc_qb.into_utf8_mut().as_str(), "k=v%201");
+  let empty_finished = QueryBuilder::new_in(System).finish_utf8("/v1/empty");
+  assert_eq!(empty_finished.as_str(), "/v1/empty");
+  let mut appended = QueryBuilder::with_capacity_in(16, System);
+  appended.push_u16("p", 1);
+  assert_eq!(appended.finish_utf8("/v1/x?a=0").as_str(), "/v1/x?a=0&p=1");
+
+  let enc = percent_encode_unreserved_in("BTC/USDC 100%", System);
+  assert_eq!(enc.as_str(), "BTC%2FUSDC%20100%25");
+  let seg = encode_path_segment_in("/v1/orders/", "bot:ord 1", System);
+  assert_eq!(seg.as_str(), "/v1/orders/bot%3Aord%201");
+
+  // EncodedBody with System and &System.
+  let jb = EncodedBody::json_in(br#"{"hello":"allocator"}"#, &System);
+  assert!(jb.is_json());
+  assert!(jb.allocator().is_some());
+  assert_eq!(jb.clone(), jb);
+  assert!(std::format!("{jb:?}").contains("Json"));
+  let tb = EncodedBody::try_text_in(b"plain text", System).unwrap();
+  assert!(tb.is_text());
+  let fb = EncodedBody::try_form_url_encoded_in(b"a=1&b=2", System).unwrap();
+  assert!(fb.is_form_url_encoded());
+  let eb: EncodedBody<System> = EncodedBody::Empty;
+  assert!(eb.allocator().is_none());
+  assert_eq!(
+    EncodedBody::try_json_in(b"{}", System).unwrap().as_bytes(),
+    b"{}"
+  );
+  assert_eq!(EncodedBody::text_in(b"x", System).as_bytes(), b"x");
+  assert_eq!(
+    EncodedBody::form_url_encoded_in(b"a=1", System).as_bytes(),
+    b"a=1"
+  );
+
+  // HttpStatusError with System and non-Clone &mut System.
+  let long_msg = "error-payload-".repeat(8);
+  let err = HttpStatusError::try_new_in(503, &long_msg, &System).unwrap();
+  assert_eq!(err.status(), 503);
+  assert_eq!(err.body(), long_msg.as_str());
+  assert!(err.allocator().is_some());
+  assert_eq!(err.clone(), err);
+  assert!(std::format!("{err:?}").contains("HttpStatusError"));
+  assert_eq!(err.into_body().as_str(), long_msg.as_str());
+
+  let mut sys3 = System;
+  let wrapped_err =
+    HttpStatusError::from_utf8_bytes(429, Utf8Bytes::copy_from_str_in(&long_msg, &mut sys3));
+  assert_eq!(wrapped_err.status(), 429);
+  assert_eq!(wrapped_err.body(), long_msg.as_str());
+
+  let mut bad = std::vec![b'a'; 64];
+  bad[5] = 0xff;
+  let lossy = HttpStatusError::from_bytes_in(502, &bad, System);
+  assert_eq!(lossy.status(), 502);
+  assert!(lossy.body().contains('\u{FFFD}'));
+  assert!(lossy.allocator().is_some());
+}
+
+#[cfg(all(feature = "uri", any(feature = "std", feature = "alloc")))]
+#[test]
+fn custom_allocator_validated_endpoint() {
+  use std::alloc::System;
+
+  use crate::ValidatedEndpoint;
+
+  let base = ValidatedEndpoint::parse_http_base_in(
+    "  https://api.long-custom-allocator-venue.example.com/v1/  ",
+    System,
+  )
+  .unwrap();
+  assert_eq!(
+    base.as_str(),
+    "https://api.long-custom-allocator-venue.example.com/v1"
+  );
+  assert!(base.allocator().is_some());
+  assert_eq!(base.clone(), base);
+  assert_eq!(
+    base
+      .join_path_and_query_in("/orders?limit=50", System)
+      .as_str(),
+    "https://api.long-custom-allocator-venue.example.com/v1/orders?limit=50"
+  );
+  assert_eq!(
+    base.join_path_and_query_in("orders", System).as_str(),
+    "https://api.long-custom-allocator-venue.example.com/v1/orders"
+  );
+  assert_eq!(
+    base.join_path_and_query_in("", System).as_str(),
+    "https://api.long-custom-allocator-venue.example.com/v1"
+  );
+
+  let rpc = ValidatedEndpoint::parse_http_in(
+    "https://rpc.long-custom-allocator.example.com/path?api-key=SECRET_123",
+    System,
+  )
+  .unwrap();
+  assert_eq!(
+    rpc.origin_form_in(System).as_str(),
+    "/path?api-key=SECRET_123"
+  );
+  assert!(!std::format!("{rpc:?}").contains("SECRET_123"));
+
+  let any_ep = ValidatedEndpoint::parse_in("https://api.example.com/v1", System).unwrap();
+  assert_eq!(any_ep.as_str(), "https://api.example.com/v1");
+  let ws_ep = ValidatedEndpoint::parse_ws_in("wss://ws.example.com/stream", System).unwrap();
+  assert_eq!(ws_ep.as_str(), "wss://ws.example.com/stream");
+}
+
+#[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
+#[test]
+fn custom_allocator_json_error_and_serde_json() {
+  use std::alloc::System;
+
+  use crate::{JsonError, Utf8Bytes};
+
+  let long_err = "deserialization failed on unexpected token at column 128".repeat(2);
+  let je = JsonError::try_new_in(&long_err, System).unwrap();
+  assert_eq!(je.message(), long_err.as_str());
+  assert!(je.allocator().is_some());
+  assert_eq!(je.clone(), je);
+  assert!(std::format!("{je:?}").contains("JsonError"));
+
+  let je2 = JsonError::new_in(&long_err, &System);
+  assert_eq!(je2.message(), long_err.as_str());
+  let je3 = JsonError::from_utf8_bytes(Utf8Bytes::copy_from_str_in("short", System));
+  assert_eq!(je3.message(), "short");
+
+  let raw_err = serde_json::from_slice::<u64>(b"not-json").unwrap_err();
+  let formatted = JsonError::from_serde_json_in(&raw_err, System);
+  assert!(!formatted.message().is_empty());
+
+  #[cfg(feature = "std")]
+  {
+    use crate::SerdeJson;
+
+    #[derive(serde::Serialize)]
+    struct Payload<'a> {
+      symbol: &'a str,
+      qty: u64,
+    }
+    let p = Payload {
+      symbol: "BTC-USD",
+      qty: 42,
+    };
+    let encoded = SerdeJson.encode_vec_in(&p, System).unwrap();
+    assert_eq!(encoded.as_slice(), br#"{"symbol":"BTC-USD","qty":42}"#);
+
+    let mut out = std::vec::Vec::new_in(System);
+    SerdeJson.encode_into(&p, &mut out).unwrap();
+    assert_eq!(out.as_slice(), encoded.as_slice());
+
+    // Failed serialization must truncate `out` back to its original length.
+    struct FailingAfterFirstField;
+    impl serde::Serialize for FailingAfterFirstField {
+      fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeStruct as _};
+        let mut st = serializer.serialize_struct("FailingAfterFirstField", 2)?;
+        st.serialize_field("ok", &1_u8)?;
+        Err(S::Error::custom("injected serialization failure"))
+      }
+    }
+
+    let mut prefixed = std::vec::Vec::new_in(System);
+    prefixed.extend_from_slice(b"prefix:");
+    let err = SerdeJson
+      .encode_into(&FailingAfterFirstField, &mut prefixed)
+      .unwrap_err();
+    assert!(err.message().contains("injected serialization failure"));
+    assert_eq!(prefixed.as_slice(), b"prefix:");
+  }
+}
+
+#[cfg(all(feature = "hex", any(feature = "std", feature = "alloc")))]
+#[test]
+fn custom_allocator_hex_helpers() {
+  use std::alloc::System;
+
+  use crate::hex::{self, HexError};
+
+  let raw = [0xde_u8, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67];
+  assert_eq!(hex::encode_in(raw, System).as_str(), "deadbeef01234567");
+  assert_eq!(
+    hex::encode_upper_in(raw, System).as_str(),
+    "DEADBEEF01234567"
+  );
+  assert_eq!(
+    hex::encode_prefixed_in(raw, System).as_str(),
+    "0xdeadbeef01234567"
+  );
+  assert_eq!(
+    hex::encode_upper_prefixed_in(raw, System).as_str(),
+    "0xDEADBEEF01234567"
+  );
+  assert_eq!(
+    hex::decode_in("0xdeadbeef01234567", System)
+      .unwrap()
+      .as_slice(),
+    &raw
+  );
+  assert!(hex::decode_in("0x", System).unwrap().is_empty());
+  assert_eq!(hex::decode_in("0xabc", System), Err(HexError::OddLength));
+}
+
+#[cfg(all(feature = "base64", any(feature = "std", feature = "alloc")))]
+#[cfg_attr(
+  all(miri, target_arch = "aarch64"),
+  ignore = "base64-simd uses an aarch64 NEON intrinsic unsupported by Miri for >=48-byte inputs"
+)]
+#[test]
+fn custom_allocator_base64_helpers() {
+  use std::alloc::System;
+
+  use crate::base64::{self, Base64Alphabet, Base64Error};
+
+  let raw = b"hello custom allocator base64 payload 0123456789";
+  let encoded = base64::encode_in(Base64Alphabet::UrlSafeNoPad, raw, System);
+  assert!(!encoded.as_str().contains('='));
+  let decoded = base64::decode_in(Base64Alphabet::UrlSafeNoPad, encoded.as_str(), System).unwrap();
+  assert_eq!(decoded.as_slice(), raw);
+  assert_eq!(
+    base64::decode_in(Base64Alphabet::Standard, "!!!!", System),
+    Err(Base64Error::InvalidEncoding)
+  );
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn encoded_body_debug_hides_payload_bytes() {
+  use crate::EncodedBody;
+
+  let secret = "do-not-print-me";
+  let secret_bytes_dbg = std::format!("{:?}", secret.as_bytes());
+  let secret_prefix_nums = "100, 111, 45";
+
+  let bodies = [
+    (
+      "Json",
+      EncodedBody::Json(std::format!(r#"{{"token":"{secret}"}}"#).into_bytes()),
+    ),
+    (
+      "Text",
+      EncodedBody::Text(std::format!("token={secret}").into_bytes()),
+    ),
+    (
+      "FormUrlEncoded",
+      EncodedBody::FormUrlEncoded(std::format!("auth={secret}").into_bytes()),
+    ),
+  ];
+
+  for (kind, body) in bodies {
+    let dbg = std::format!("{body:?}");
+    assert!(dbg.contains(kind), "expected variant {kind} in {dbg}");
+    assert!(
+      dbg.contains(&std::format!("len: {}", body.len())),
+      "expected byte length in {dbg}"
+    );
+    assert!(!dbg.contains(secret), "secret text leaked in {dbg}");
+    assert!(
+      !dbg.contains(&secret_bytes_dbg),
+      "secret byte list leaked in {dbg}"
+    );
+    assert!(
+      !dbg.contains(secret_prefix_nums),
+      "secret byte numbers leaked in {dbg}"
+    );
+  }
+
+  assert_eq!(std::format!("{:?}", EncodedBody::empty()), "Empty");
 }

@@ -1,11 +1,16 @@
 //! SIMD-accelerated Base64 encoding and decoding helpers backed by `base64-simd`.
 
 #[cfg(any(feature = "std", feature = "alloc"))]
+use core::alloc::Allocator;
+#[cfg(any(feature = "std", feature = "alloc"))]
 use std::{string::String, vec::Vec};
 
 use base64_simd::AsOut as _;
 use thiserror::Error;
 use vitrina::View;
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+use crate::{BytesMut, Utf8Bytes};
 
 /// Base64 alphabet and padding configuration.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, View)]
@@ -163,4 +168,42 @@ pub fn decode(alphabet: Base64Alphabet, input: impl AsRef<[u8]>) -> Result<Vec<u
     .engine()
     .decode_to_vec(input)
     .map_err(|_| Base64Error::InvalidEncoding)
+}
+
+/// Encodes `input` into [`Utf8Bytes`] backed by `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "base64", any(feature = "std", feature = "alloc"))))
+)]
+pub fn encode_in<A: Allocator>(
+  alphabet: Base64Alphabet,
+  input: impl AsRef<[u8]>,
+  alloc: A,
+) -> Utf8Bytes<A> {
+  let input = input.as_ref();
+  let out_len = encoded_len(alphabet, input.len()).expect("base64 output length overflow");
+  let mut buf = BytesMut::zeroed_in(out_len, alloc);
+  let _ =
+    encode_to_slice(alphabet, input, buf.as_mut_slice()).expect("allocated exact base64 length");
+  Utf8Bytes::from_utf8(buf.freeze()).expect("base64 encoding is always valid ASCII UTF-8")
+}
+
+/// Decodes a Base64 slice into a `Vec<u8, A>` allocated in `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "base64", any(feature = "std", feature = "alloc"))))
+)]
+pub fn decode_in<A: Allocator>(
+  alphabet: Base64Alphabet,
+  input: impl AsRef<[u8]>,
+  alloc: A,
+) -> Result<Vec<u8, A>, Base64Error> {
+  let input = input.as_ref();
+  let out_len = decoded_len(alphabet, input)?;
+  let mut out = Vec::with_capacity_in(out_len, alloc);
+  out.resize(out_len, 0);
+  let _ = decode_to_slice(alphabet, input, &mut out)?;
+  Ok(out)
 }

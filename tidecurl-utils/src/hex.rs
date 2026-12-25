@@ -1,10 +1,15 @@
 //! SIMD-accelerated hexadecimal encoding and decoding helpers backed by `const-hex`.
 
 #[cfg(any(feature = "std", feature = "alloc"))]
+use core::alloc::Allocator;
+#[cfg(any(feature = "std", feature = "alloc"))]
 use std::{string::String, vec::Vec};
 
 use thiserror::Error;
 use vitrina::View;
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+use crate::{BytesMut, Utf8Bytes};
 
 /// Error returned when validating, encoding into a fixed buffer, or decoding hexadecimal data.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Error, View)]
@@ -159,4 +164,103 @@ pub fn encode_upper_prefixed(input: impl AsRef<[u8]>) -> String {
 #[inline]
 pub fn decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, HexError> {
   const_hex::decode(input).map_err(HexError::from)
+}
+
+/// Encodes `input` as lowercase hexadecimal into [`Utf8Bytes`] backed by `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "hex", any(feature = "std", feature = "alloc"))))
+)]
+pub fn encode_in<A: Allocator>(input: impl AsRef<[u8]>, alloc: A) -> Utf8Bytes<A> {
+  let input = input.as_ref();
+  let out_len = input
+    .len()
+    .checked_mul(2)
+    .expect("hex output length overflow");
+  let mut buf = BytesMut::zeroed_in(out_len, alloc);
+  encode_to_slice(input, buf.as_mut_slice()).expect("allocated exact hex length");
+  Utf8Bytes::from_utf8(buf.freeze()).expect("hex encoding is always valid ASCII UTF-8")
+}
+
+/// Encodes `input` as uppercase hexadecimal into [`Utf8Bytes`] backed by `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "hex", any(feature = "std", feature = "alloc"))))
+)]
+pub fn encode_upper_in<A: Allocator>(input: impl AsRef<[u8]>, alloc: A) -> Utf8Bytes<A> {
+  let input = input.as_ref();
+  let out_len = input
+    .len()
+    .checked_mul(2)
+    .expect("hex output length overflow");
+  let mut buf = BytesMut::zeroed_in(out_len, alloc);
+  encode_to_slice_upper(input, buf.as_mut_slice()).expect("allocated exact hex length");
+  Utf8Bytes::from_utf8(buf.freeze()).expect("hex encoding is always valid ASCII UTF-8")
+}
+
+/// Encodes `input` as `0x`-prefixed lowercase hexadecimal into [`Utf8Bytes`] backed by `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "hex", any(feature = "std", feature = "alloc"))))
+)]
+pub fn encode_prefixed_in<A: Allocator>(input: impl AsRef<[u8]>, alloc: A) -> Utf8Bytes<A> {
+  let input = input.as_ref();
+  let hex_len = input
+    .len()
+    .checked_mul(2)
+    .expect("hex output length overflow");
+  let out_len = hex_len.checked_add(2).expect("hex output length overflow");
+  let mut buf = BytesMut::zeroed_in(out_len, alloc);
+  let dst = buf.as_mut_slice();
+  dst[0] = b'0';
+  dst[1] = b'x';
+  encode_to_slice(input, &mut dst[2..]).expect("allocated exact hex length");
+  Utf8Bytes::from_utf8(buf.freeze()).expect("hex encoding is always valid ASCII UTF-8")
+}
+
+/// Encodes `input` as `0x`-prefixed uppercase hexadecimal into [`Utf8Bytes`] backed by `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "hex", any(feature = "std", feature = "alloc"))))
+)]
+pub fn encode_upper_prefixed_in<A: Allocator>(input: impl AsRef<[u8]>, alloc: A) -> Utf8Bytes<A> {
+  let input = input.as_ref();
+  let hex_len = input
+    .len()
+    .checked_mul(2)
+    .expect("hex output length overflow");
+  let out_len = hex_len.checked_add(2).expect("hex output length overflow");
+  let mut buf = BytesMut::zeroed_in(out_len, alloc);
+  let dst = buf.as_mut_slice();
+  dst[0] = b'0';
+  dst[1] = b'x';
+  encode_to_slice_upper(input, &mut dst[2..]).expect("allocated exact hex length");
+  Utf8Bytes::from_utf8(buf.freeze()).expect("hex encoding is always valid ASCII UTF-8")
+}
+
+/// Decodes a hex string (with optional `0x` / `0X` prefix) into a `Vec<u8, A>` allocated in
+/// `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "hex", any(feature = "std", feature = "alloc"))))
+)]
+pub fn decode_in<A: Allocator>(input: impl AsRef<[u8]>, alloc: A) -> Result<Vec<u8, A>, HexError> {
+  let bytes = input.as_ref();
+  let stripped = bytes
+    .strip_prefix(b"0x")
+    .or_else(|| bytes.strip_prefix(b"0X"))
+    .unwrap_or(bytes);
+  if !stripped.len().is_multiple_of(2) {
+    return Err(HexError::OddLength);
+  }
+  let out_len = stripped.len() / 2;
+  let mut out = Vec::with_capacity_in(out_len, alloc);
+  out.resize(out_len, 0);
+  decode_to_slice(bytes, &mut out)?;
+  Ok(out)
 }

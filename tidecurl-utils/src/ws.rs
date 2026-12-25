@@ -1,7 +1,12 @@
 //! Venue-agnostic Sans-I/O WebSocket heartbeat, sequence-gap, and subscription tracking helpers.
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-use std::vec::Vec;
+use core::{
+  alloc::{AllocError, Allocator},
+  fmt,
+};
+#[cfg(any(feature = "std", feature = "alloc"))]
+use std::{alloc::Global, vec::Vec};
 
 use vitrina::View;
 
@@ -187,11 +192,40 @@ impl SequenceTracker {
 /// sessions.
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubscriptionSet<T> {
-  desired: Vec<T>,
-  confirmed: Vec<T>,
+pub struct SubscriptionSet<T, A: Allocator = Global> {
+  desired: Vec<T, A>,
+  confirmed: Vec<T, A>,
 }
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<T: fmt::Debug, A: Allocator> fmt::Debug for SubscriptionSet<T, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("SubscriptionSet")
+      .field("desired", &self.desired)
+      .field("confirmed", &self.confirmed)
+      .finish()
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<T: Clone, A: Allocator + Clone> Clone for SubscriptionSet<T, A> {
+  fn clone(&self) -> Self {
+    Self {
+      desired: self.desired.clone(),
+      confirmed: self.confirmed.clone(),
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<T: PartialEq, A: Allocator> PartialEq for SubscriptionSet<T, A> {
+  fn eq(&self, other: &Self) -> bool {
+    self.desired == other.desired && self.confirmed == other.confirmed
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<T: Eq, A: Allocator> Eq for SubscriptionSet<T, A> {}
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 impl<T> Default for SubscriptionSet<T> {
@@ -210,6 +244,69 @@ impl<T> SubscriptionSet<T> {
       desired: Vec::new(),
       confirmed: Vec::new(),
     }
+  }
+
+  /// Creates an empty [`SubscriptionSet`] pre-allocated for `capacity` desired and confirmed
+  /// subscriptions.
+  #[inline]
+  pub fn with_capacity(capacity: usize) -> Self {
+    Self::with_capacity_in(capacity, Global)
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<T, A: Allocator> SubscriptionSet<T, A> {
+  /// Creates an empty [`SubscriptionSet`] backed by `alloc` without allocating until subscriptions
+  /// are registered.
+  #[inline]
+  pub fn new_in(alloc: A) -> Self
+  where
+    A: Clone,
+  {
+    Self {
+      desired: Vec::new_in(alloc.clone()),
+      confirmed: Vec::new_in(alloc),
+    }
+  }
+
+  /// Creates an empty [`SubscriptionSet`] backed by `alloc`, pre-allocated for `capacity` desired
+  /// and confirmed subscriptions.
+  #[inline]
+  pub fn with_capacity_in(capacity: usize, alloc: A) -> Self
+  where
+    A: Clone,
+  {
+    Self {
+      desired: Vec::with_capacity_in(capacity, alloc.clone()),
+      confirmed: Vec::with_capacity_in(capacity, alloc),
+    }
+  }
+
+  /// Fallibly creates an empty [`SubscriptionSet`] backed by `alloc`, pre-allocated for `capacity`
+  /// desired and confirmed subscriptions.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses either reservation.
+  pub fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<Self, AllocError>
+  where
+    A: Clone,
+  {
+    let mut desired = Vec::new_in(alloc.clone());
+    desired
+      .try_reserve_exact(capacity)
+      .map_err(|_| AllocError)?;
+    let mut confirmed = Vec::new_in(alloc);
+    confirmed
+      .try_reserve_exact(capacity)
+      .map_err(|_| AllocError)?;
+    Ok(Self { desired, confirmed })
+  }
+
+  /// Returns a shared reference to the underlying allocator.
+  #[inline]
+  pub fn allocator(&self) -> &A {
+    self.desired.allocator()
   }
 
   /// Returns all desired subscriptions in registration order.
@@ -239,7 +336,7 @@ impl<T> SubscriptionSet<T> {
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-impl<T: Eq> SubscriptionSet<T> {
+impl<T: Eq, A: Allocator> SubscriptionSet<T, A> {
   /// Returns `true` if `sub` is registered as desired.
   #[inline]
   pub fn is_desired(&self, sub: &T) -> bool {

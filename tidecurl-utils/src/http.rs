@@ -2,10 +2,14 @@
 //! codec seam.
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-use core::fmt::Write as _;
+use core::{
+  alloc::{AllocError, Allocator},
+  fmt::Write as _,
+  hash::{Hash, Hasher},
+};
 use core::{fmt, str::FromStr};
 #[cfg(any(feature = "std", feature = "alloc"))]
-use std::{string::String, vec::Vec};
+use std::{alloc::Global, string::String, vec::Vec};
 
 #[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
 use serde::{Serialize, de::DeserializeOwned};
@@ -13,7 +17,7 @@ use thiserror::Error;
 use vitrina::View;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-use crate::{Utf8Bytes, utf8_from_string};
+use crate::{Utf8Bytes, Utf8BytesMut};
 
 /// Canonical `Content-Type` header value for JSON request bodies (`"application/json"`).
 pub const CONTENT_TYPE_JSON: &str = "application/json";
@@ -285,15 +289,108 @@ pub fn encode_path_segment(prefix: &str, segment: &str) -> String {
   out
 }
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+fn push_percent_encoded_utf8<A: Allocator>(out: &mut Utf8BytesMut<A>, input: &str) {
+  for &byte in input.as_bytes() {
+    if is_unreserved_byte(byte) {
+      out.push(byte as char);
+    } else {
+      out.push('%');
+      out.push(HEX_UPPER[(byte >> 4) as usize] as char);
+      out.push(HEX_UPPER[(byte & 0x0F) as usize] as char);
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+struct PercentEncodeWriter<'a, A: Allocator>(&'a mut Utf8BytesMut<A>);
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> fmt::Write for PercentEncodeWriter<'_, A> {
+  fn write_str(&mut self, s: &str) -> fmt::Result {
+    push_percent_encoded_utf8(self.0, s);
+    Ok(())
+  }
+}
+
+/// Percent-encodes `input` under RFC 3986 §2.3 `unreserved` rules (uppercase `%XX`) into
+/// [`Utf8Bytes`] backed by `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+#[inline]
+pub fn percent_encode_unreserved_in<A: Allocator>(input: &str, alloc: A) -> Utf8Bytes<A> {
+  let mut out = Utf8BytesMut::with_capacity_in(input.len(), alloc);
+  push_percent_encoded_utf8(&mut out, input);
+  out.freeze()
+}
+
+/// Appends a single RFC 3986 percent-encoded path segment onto `prefix`, storing the result in
+/// [`Utf8Bytes`] backed by `alloc`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+#[inline]
+pub fn encode_path_segment_in<A: Allocator>(prefix: &str, segment: &str, alloc: A) -> Utf8Bytes<A> {
+  let mut out = Utf8BytesMut::with_capacity_in(prefix.len().saturating_add(segment.len()), alloc);
+  out.push_str(prefix);
+  push_percent_encoded_utf8(&mut out, segment);
+  out.freeze()
+}
+
 /// Wire-order-preserving RFC 3986 query-string builder.
 ///
 /// Preserves exact caller insertion order (required by canonical HMAC/Ed25519 request signers),
 /// emits uppercase `%XX` percent-escapes (`%20` for spaces, never `+`), and omits `?` when empty.
+///
+/// Backed by [`Utf8BytesMut`] so short queries stay inline and longer queries allocate through `A`.
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct QueryBuilder {
-  buf: String,
+pub struct QueryBuilder<A: Allocator = Global> {
+  buf: Utf8BytesMut<A>,
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> fmt::Debug for QueryBuilder<A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("QueryBuilder")
+      .field("buf", &self.buf.as_str())
+      .finish()
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator + Clone> Clone for QueryBuilder<A> {
+  fn clone(&self) -> Self {
+    Self {
+      buf: self.buf.clone(),
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> PartialEq for QueryBuilder<A> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.buf.as_str() == other.buf.as_str()
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Eq for QueryBuilder<A> {}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Hash for QueryBuilder<A> {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.buf.as_str().hash(state);
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl Default for QueryBuilder {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -301,15 +398,76 @@ impl QueryBuilder {
   /// Creates an empty [`QueryBuilder`].
   #[inline]
   pub const fn new() -> Self {
-    Self { buf: String::new() }
+    Self {
+      buf: Utf8BytesMut::new(),
+    }
   }
 
   /// Creates an empty [`QueryBuilder`] pre-allocated for `capacity` bytes.
   #[inline]
   pub fn with_capacity(capacity: usize) -> Self {
     Self {
-      buf: String::with_capacity(capacity),
+      buf: Utf8BytesMut::with_capacity(capacity),
     }
+  }
+
+  /// Consumes the builder and returns the raw query string without a leading `?`.
+  #[inline]
+  pub fn into_query(self) -> String {
+    self.buf.into_string()
+  }
+
+  /// Consumes the builder and appends `?{query}` onto `path` when non-empty, or returns `path`
+  /// unchanged when no parameters were pushed.
+  pub fn finish(self, path: &str) -> String {
+    if self.buf.is_empty() {
+      return String::from(path);
+    }
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let mut out =
+      String::with_capacity(path.len().saturating_add(1).saturating_add(self.buf.len()));
+    out.push_str(path);
+    out.push(sep);
+    out.push_str(self.buf.as_str());
+    out
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> QueryBuilder<A> {
+  /// Creates an empty [`QueryBuilder`] backed by `alloc`.
+  #[inline]
+  pub fn new_in(alloc: A) -> Self {
+    Self {
+      buf: Utf8BytesMut::new_in(alloc),
+    }
+  }
+
+  /// Creates an empty [`QueryBuilder`] backed by `alloc`, pre-allocated for `capacity` bytes.
+  #[inline]
+  pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
+    Self {
+      buf: Utf8BytesMut::with_capacity_in(capacity, alloc),
+    }
+  }
+
+  /// Fallibly creates an empty [`QueryBuilder`] backed by `alloc`, pre-allocated for `capacity`
+  /// bytes.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `capacity` overflows or `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<Self, AllocError> {
+    Utf8BytesMut::try_with_capacity_in(capacity, alloc)
+      .map(|buf| Self { buf })
+      .map_err(|_| AllocError)
+  }
+
+  /// Returns a shared reference to the underlying allocator.
+  #[inline]
+  pub fn allocator(&self) -> &A {
+    self.buf.allocator()
   }
 
   /// Returns `true` if no query parameters have been pushed.
@@ -335,9 +493,9 @@ impl QueryBuilder {
   /// `unreserved` rules.
   pub fn push_str(&mut self, key: &str, value: &str) -> &mut Self {
     self.push_sep();
-    push_percent_encoded(&mut self.buf, key);
+    push_percent_encoded_utf8(&mut self.buf, key);
     self.buf.push('=');
-    push_percent_encoded(&mut self.buf, value);
+    push_percent_encoded_utf8(&mut self.buf, value);
     self
   }
 
@@ -345,24 +503,27 @@ impl QueryBuilder {
   /// is validated/encoded).
   pub fn push_raw_value(&mut self, key: &str, encoded_value: &str) -> &mut Self {
     self.push_sep();
-    push_percent_encoded(&mut self.buf, key);
+    push_percent_encoded_utf8(&mut self.buf, key);
     self.buf.push('=');
     self.buf.push_str(encoded_value);
     self
   }
 
   /// Appends a `key=value` parameter by formatting `value` via [`fmt::Display`] and
-  /// percent-encoding the formatted representation.
+  /// percent-encoding the formatted representation directly into the builder's buffer without
+  /// intermediate allocation.
   pub fn push_display(&mut self, key: &str, value: impl fmt::Display) -> &mut Self {
-    let mut tmp = String::new();
-    let _ = write!(tmp, "{value}");
-    self.push_str(key, &tmp)
+    self.push_sep();
+    push_percent_encoded_utf8(&mut self.buf, key);
+    self.buf.push('=');
+    let _ = write!(PercentEncodeWriter(&mut self.buf), "{value}");
+    self
   }
 
   /// Appends a signed 64-bit integer parameter without intermediate allocation.
   pub fn push_i64(&mut self, key: &str, value: i64) -> &mut Self {
     self.push_sep();
-    push_percent_encoded(&mut self.buf, key);
+    push_percent_encoded_utf8(&mut self.buf, key);
     self.buf.push('=');
     let _ = write!(self.buf, "{value}");
     self
@@ -371,7 +532,7 @@ impl QueryBuilder {
   /// Appends an unsigned 64-bit integer parameter without intermediate allocation.
   pub fn push_u64(&mut self, key: &str, value: u64) -> &mut Self {
     self.push_sep();
-    push_percent_encoded(&mut self.buf, key);
+    push_percent_encoded_utf8(&mut self.buf, key);
     self.buf.push('=');
     let _ = write!(self.buf, "{value}");
     self
@@ -380,7 +541,7 @@ impl QueryBuilder {
   /// Appends an unsigned 16-bit integer parameter without intermediate allocation.
   pub fn push_u16(&mut self, key: &str, value: u16) -> &mut Self {
     self.push_sep();
-    push_percent_encoded(&mut self.buf, key);
+    push_percent_encoded_utf8(&mut self.buf, key);
     self.buf.push('=');
     let _ = write!(self.buf, "{value}");
     self
@@ -389,56 +550,226 @@ impl QueryBuilder {
   /// Appends a lowercase boolean (`true` / `false`) parameter.
   pub fn push_bool(&mut self, key: &str, value: bool) -> &mut Self {
     self.push_sep();
-    push_percent_encoded(&mut self.buf, key);
+    push_percent_encoded_utf8(&mut self.buf, key);
     self.buf.push('=');
     self.buf.push_str(if value { "true" } else { "false" });
     self
   }
 
-  /// Consumes the builder and returns the raw query string without a leading `?`.
+  /// Consumes the builder and returns the underlying mutable [`Utf8BytesMut`] query buffer without
+  /// copying.
   #[inline]
-  pub fn into_query(self) -> String {
+  pub fn into_utf8_mut(self) -> Utf8BytesMut<A> {
     self.buf
   }
 
-  /// Consumes the builder and appends `?{query}` onto `path` when non-empty, or returns `path`
-  /// unchanged when no parameters were pushed.
-  pub fn finish(self, path: &str) -> String {
+  /// Consumes the builder and freezes the raw query string into [`Utf8Bytes`] without copying heap
+  /// storage.
+  #[inline]
+  pub fn into_utf8_bytes(self) -> Utf8Bytes<A> {
+    self.buf.freeze()
+  }
+
+  /// Consumes the builder and returns `{path}?{query}` (or `path` unchanged when empty) allocated
+  /// in `alloc`.
+  pub fn finish_utf8_in<B: Allocator>(self, path: &str, alloc: B) -> Utf8Bytes<B> {
     if self.buf.is_empty() {
-      return String::from(path);
+      return Utf8Bytes::copy_from_str_in(path, alloc);
     }
     let sep = if path.contains('?') { '&' } else { '?' };
-    let mut out =
-      String::with_capacity(path.len().saturating_add(1).saturating_add(self.buf.len()));
+    let mut out = Utf8BytesMut::with_capacity_in(
+      path.len().saturating_add(1).saturating_add(self.buf.len()),
+      alloc,
+    );
     out.push_str(path);
     out.push(sep);
-    out.push_str(&self.buf);
-    out
+    out.push_str(self.buf.as_str());
+    out.freeze()
+  }
+
+  /// Consumes the builder and returns `{path}?{query}` (or `path` unchanged when empty) allocated
+  /// in a clone of this builder's allocator.
+  #[inline]
+  pub fn finish_utf8(self, path: &str) -> Utf8Bytes<A>
+  where
+    A: Clone,
+  {
+    let alloc = self.buf.allocator().clone();
+    self.finish_utf8_in(path, alloc)
   }
 }
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+fn copy_vec_in<A: Allocator>(bytes: &[u8], alloc: A) -> Vec<u8, A> {
+  let mut out = Vec::with_capacity_in(bytes.len(), alloc);
+  out.extend_from_slice(bytes);
+  out
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+fn try_copy_vec_in<A: Allocator>(bytes: &[u8], alloc: A) -> Result<Vec<u8, A>, AllocError> {
+  let mut out = Vec::new_in(alloc);
+  out.try_reserve_exact(bytes.len()).map_err(|_| AllocError)?;
+  out.extend_from_slice(bytes);
+  Ok(out)
+}
+
 /// Serialized HTTP request body produced by a transport-blind REST operation.
+///
+/// `Debug` output prints only the variant kind and payload byte length so request bodies carrying
+/// credentials or secrets are not leaked to logs.
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, View)]
+#[derive(View)]
 #[view(is(attrs(inline)))]
 #[non_exhaustive]
-pub enum EncodedBody {
+pub enum EncodedBody<A: Allocator = Global> {
   /// No request body.
-  #[default]
   #[view(skip)]
   Empty,
   /// Compact UTF-8 JSON body (`Content-Type: application/json`).
-  Json(Vec<u8>),
+  Json(Vec<u8, A>),
   /// UTF-8 plain text body (`Content-Type: text/plain; charset=utf-8`).
-  Text(Vec<u8>),
+  Text(Vec<u8, A>),
   /// Form URL-encoded body (`Content-Type: application/x-www-form-urlencoded`).
-  FormUrlEncoded(Vec<u8>),
+  FormUrlEncoded(Vec<u8, A>),
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> fmt::Debug for EncodedBody<A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Empty => f.write_str("Empty"),
+      Self::Json(bytes) => f.debug_struct("Json").field("len", &bytes.len()).finish(),
+      Self::Text(bytes) => f.debug_struct("Text").field("len", &bytes.len()).finish(),
+      Self::FormUrlEncoded(bytes) => f
+        .debug_struct("FormUrlEncoded")
+        .field("len", &bytes.len())
+        .finish(),
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator + Clone> Clone for EncodedBody<A> {
+  fn clone(&self) -> Self {
+    match self {
+      Self::Empty => Self::Empty,
+      Self::Json(bytes) => Self::Json(bytes.clone()),
+      Self::Text(bytes) => Self::Text(bytes.clone()),
+      Self::FormUrlEncoded(bytes) => Self::FormUrlEncoded(bytes.clone()),
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> PartialEq for EncodedBody<A> {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Empty, Self::Empty) => true,
+      (Self::Json(a), Self::Json(b))
+      | (Self::Text(a), Self::Text(b))
+      | (Self::FormUrlEncoded(a), Self::FormUrlEncoded(b)) => a.as_slice() == b.as_slice(),
+      _ => false,
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Eq for EncodedBody<A> {}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Hash for EncodedBody<A> {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    core::mem::discriminant(self).hash(state);
+    match self {
+      Self::Empty => {}
+      Self::Json(bytes) | Self::Text(bytes) | Self::FormUrlEncoded(bytes) => {
+        bytes.as_slice().hash(state);
+      }
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl Default for EncodedBody {
+  #[inline]
+  fn default() -> Self {
+    Self::Empty
+  }
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 impl EncodedBody {
-  /// Returns `true` if there is no payload bytes (either [`EncodedBody::Empty`] or an empty
+  /// Returns an empty [`EncodedBody`] using the default global allocator type.
+  #[inline]
+  pub const fn empty() -> Self {
+    Self::Empty
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> EncodedBody<A> {
+  /// Constructs a [`Self::Json`] body by copying `bytes` into `alloc`.
+  #[inline]
+  pub fn json_in(bytes: &[u8], alloc: A) -> Self {
+    Self::Json(copy_vec_in(bytes, alloc))
+  }
+
+  /// Fallibly constructs a [`Self::Json`] body by copying `bytes` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_json_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
+    try_copy_vec_in(bytes, alloc).map(Self::Json)
+  }
+
+  /// Constructs a [`Self::Text`] body by copying `bytes` into `alloc`.
+  #[inline]
+  pub fn text_in(bytes: &[u8], alloc: A) -> Self {
+    Self::Text(copy_vec_in(bytes, alloc))
+  }
+
+  /// Fallibly constructs a [`Self::Text`] body by copying `bytes` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_text_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
+    try_copy_vec_in(bytes, alloc).map(Self::Text)
+  }
+
+  /// Constructs a [`Self::FormUrlEncoded`] body by copying `bytes` into `alloc`.
+  #[inline]
+  pub fn form_url_encoded_in(bytes: &[u8], alloc: A) -> Self {
+    Self::FormUrlEncoded(copy_vec_in(bytes, alloc))
+  }
+
+  /// Fallibly constructs a [`Self::FormUrlEncoded`] body by copying `bytes` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the reservation.
+  #[inline]
+  pub fn try_form_url_encoded_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
+    try_copy_vec_in(bytes, alloc).map(Self::FormUrlEncoded)
+  }
+
+  /// Returns a shared reference to the payload's allocator, or `None` for [`Self::Empty`].
+  #[inline]
+  pub fn allocator(&self) -> Option<&A> {
+    match self {
+      Self::Empty => None,
+      Self::Json(bytes) | Self::Text(bytes) | Self::FormUrlEncoded(bytes) => {
+        Some(bytes.allocator())
+      }
+    }
+  }
+
+  /// Returns `true` if there are no payload bytes (either [`EncodedBody::Empty`] or an empty
   /// buffer).
   #[inline]
   pub fn is_empty(&self) -> bool {
@@ -478,24 +809,68 @@ impl EncodedBody {
   }
 }
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+const MAX_HTTP_STATUS_BODY_PREVIEW_BYTES: usize = 1024;
+
 /// Non-2xx HTTP response whose body could not be decoded into a venue-specific structured error.
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Error, View)]
+#[derive(Error, View)]
 #[error("HTTP {status}: {body}")]
 #[view(get(attrs(inline)))]
-pub struct HttpStatusError {
+pub struct HttpStatusError<A: Allocator = Global> {
   /// Raw HTTP status code.
   #[view(get(const))]
   status: u16,
   /// Truncated UTF-8 preview of the raw response body.
-  body: Utf8Bytes,
+  body: Utf8Bytes<A>,
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> fmt::Debug for HttpStatusError<A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("HttpStatusError")
+      .field("status", &self.status)
+      .field("body", &self.body)
+      .finish()
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Clone for HttpStatusError<A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      status: self.status,
+      body: self.body.clone(),
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> PartialEq for HttpStatusError<A> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.status == other.status && self.body == other.body
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Eq for HttpStatusError<A> {}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Hash for HttpStatusError<A> {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.status.hash(state);
+    self.body.hash(state);
+  }
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 impl HttpStatusError {
   /// Maximum preview byte length preserved from raw error response bodies (`1024` bytes).
-  pub const MAX_BODY_PREVIEW_BYTES: usize = 1024;
+  pub const MAX_BODY_PREVIEW_BYTES: usize = MAX_HTTP_STATUS_BODY_PREVIEW_BYTES;
 
   /// Creates an [`HttpStatusError`] directly from a status code and body preview.
   #[inline]
@@ -508,22 +883,81 @@ impl HttpStatusError {
 
   /// Creates an [`HttpStatusError`] from a status code and raw response body bytes, truncating the
   /// preview to [`Self::MAX_BODY_PREVIEW_BYTES`] on a valid UTF-8 boundary.
+  #[inline]
   pub fn from_bytes(status: u16, bytes: &[u8]) -> Self {
-    let preview = match core::str::from_utf8(bytes) {
-      Ok(s) => truncate_utf8(s, Self::MAX_BODY_PREVIEW_BYTES),
-      Err(_) => {
-        let len = bytes.len().min(Self::MAX_BODY_PREVIEW_BYTES);
-        let lossy = String::from_utf8_lossy(&bytes[..len]);
-        return Self {
-          status,
-          body: utf8_from_string(lossy.into_owned()),
-        };
-      }
-    };
+    Self::from_bytes_in(status, bytes, Global)
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> HttpStatusError<A> {
+  /// Creates an [`HttpStatusError`] by copying `body` into `alloc`.
+  #[inline]
+  pub fn new_in(status: u16, body: &str, alloc: A) -> Self {
     Self {
       status,
-      body: Utf8Bytes::copy_from_str(preview),
+      body: Utf8Bytes::copy_from_str_in(body, alloc),
     }
+  }
+
+  /// Fallibly creates an [`HttpStatusError`] by copying `body` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the allocation or capacity overflows.
+  #[inline]
+  pub fn try_new_in(status: u16, body: &str, alloc: A) -> Result<Self, AllocError> {
+    Utf8Bytes::try_copy_from_str_in(body, alloc)
+      .map(|body| Self { status, body })
+      .map_err(|_| AllocError)
+  }
+
+  /// Wraps an already-constructed [`Utf8Bytes`] preview without copying.
+  #[inline]
+  pub const fn from_utf8_bytes(status: u16, body: Utf8Bytes<A>) -> Self {
+    Self { status, body }
+  }
+
+  /// Creates an [`HttpStatusError`] in `alloc` from raw response body bytes, truncating the
+  /// preview to [`HttpStatusError::MAX_BODY_PREVIEW_BYTES`] on a valid UTF-8 boundary and
+  /// replacing malformed sequences with `U+FFFD` without touching `Global`.
+  pub fn from_bytes_in(status: u16, bytes: &[u8], alloc: A) -> Self {
+    match core::str::from_utf8(bytes) {
+      Ok(s) => {
+        let preview = truncate_utf8(s, MAX_HTTP_STATUS_BODY_PREVIEW_BYTES);
+        Self {
+          status,
+          body: Utf8Bytes::copy_from_str_in(preview, alloc),
+        }
+      }
+      Err(_) => {
+        let slice = &bytes[..bytes.len().min(MAX_HTTP_STATUS_BODY_PREVIEW_BYTES)];
+        let mut out = Utf8BytesMut::with_capacity_in(slice.len(), alloc);
+        for chunk in slice.utf8_chunks() {
+          out.push_str(chunk.valid());
+          if !chunk.invalid().is_empty() {
+            out.push('\u{FFFD}');
+          }
+        }
+        Self {
+          status,
+          body: out.freeze(),
+        }
+      }
+    }
+  }
+
+  /// Returns a shared reference to the heap allocator backing the body preview, or `None` when
+  /// the preview is stored inline, static, or empty.
+  #[inline]
+  pub fn allocator(&self) -> Option<&A> {
+    self.body.allocator()
+  }
+
+  /// Consumes `self` and returns the underlying [`Utf8Bytes`] preview.
+  #[inline]
+  pub fn into_body(self) -> Utf8Bytes<A> {
+    self.body
   }
 
   /// Returns `true` if `status` is in the 4xx client error range (`400..500`).
@@ -557,10 +991,48 @@ impl HttpStatusError {
   docsrs,
   doc(cfg(all(feature = "serde", any(feature = "std", feature = "alloc"))))
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Error)]
+#[derive(Error)]
 #[error("{message}")]
-pub struct JsonError {
-  message: Utf8Bytes,
+pub struct JsonError<A: Allocator = Global> {
+  message: Utf8Bytes<A>,
+}
+
+#[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
+impl<A: Allocator> fmt::Debug for JsonError<A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("JsonError")
+      .field("message", &self.message)
+      .finish()
+  }
+}
+
+#[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
+impl<A: Allocator> Clone for JsonError<A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      message: self.message.clone(),
+    }
+  }
+}
+
+#[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
+impl<A: Allocator> PartialEq for JsonError<A> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.message == other.message
+  }
+}
+
+#[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
+impl<A: Allocator> Eq for JsonError<A> {}
+
+#[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
+impl<A: Allocator> Hash for JsonError<A> {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.message.hash(state);
+  }
 }
 
 #[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
@@ -572,11 +1044,57 @@ impl JsonError {
       message: message.into(),
     }
   }
+}
+
+#[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
+impl<A: Allocator> JsonError<A> {
+  /// Creates a [`JsonError`] by copying `message` into `alloc`.
+  #[inline]
+  pub fn new_in(message: &str, alloc: A) -> Self {
+    Self {
+      message: Utf8Bytes::copy_from_str_in(message, alloc),
+    }
+  }
+
+  /// Fallibly creates a [`JsonError`] by copying `message` into `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the allocation or capacity overflows.
+  #[inline]
+  pub fn try_new_in(message: &str, alloc: A) -> Result<Self, AllocError> {
+    Utf8Bytes::try_copy_from_str_in(message, alloc)
+      .map(|message| Self { message })
+      .map_err(|_| AllocError)
+  }
+
+  /// Wraps an already-constructed [`Utf8Bytes`] message without copying.
+  #[inline]
+  pub const fn from_utf8_bytes(message: Utf8Bytes<A>) -> Self {
+    Self { message }
+  }
+
+  /// Formats a `serde_json::Error` directly into `alloc` without intermediate `Global` string
+  /// allocation.
+  pub fn from_serde_json_in(err: &serde_json::Error, alloc: A) -> Self {
+    let mut out = Utf8BytesMut::new_in(alloc);
+    let _ = write!(out, "{err}");
+    Self {
+      message: out.freeze(),
+    }
+  }
 
   /// Returns the underlying diagnostic message.
   #[inline]
   pub fn message(&self) -> &str {
     self.message.as_str()
+  }
+
+  /// Returns a shared reference to the heap allocator backing the diagnostic message, or `None`
+  /// when stored inline, static, or empty.
+  #[inline]
+  pub fn allocator(&self) -> Option<&A> {
+    self.message.allocator()
   }
 }
 
@@ -584,10 +1102,7 @@ impl JsonError {
 impl From<serde_json::Error> for JsonError {
   #[inline]
   fn from(err: serde_json::Error) -> Self {
-    use std::string::ToString as _;
-    Self {
-      message: utf8_from_string(err.to_string()),
-    }
+    Self::from_serde_json_in(&err, Global)
   }
 }
 
@@ -617,6 +1132,44 @@ pub trait JsonCodec {
 )]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SerdeJson;
+
+#[cfg(all(feature = "serde", feature = "std"))]
+impl SerdeJson {
+  /// Encodes `value` into compact UTF-8 JSON bytes allocated in `alloc`.
+  ///
+  /// Requires the `std` feature because `serde_json::to_writer` writes through `std::io::Write`.
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "serde", feature = "std"))))]
+  pub fn encode_vec_in<T: Serialize + ?Sized, A: Allocator + Clone>(
+    &self,
+    value: &T,
+    alloc: A,
+  ) -> Result<Vec<u8, A>, JsonError<A>> {
+    let mut out = Vec::with_capacity_in(128, alloc.clone());
+    serde_json::to_writer(&mut out, value)
+      .map_err(|err| JsonError::from_serde_json_in(&err, alloc))?;
+    Ok(out)
+  }
+
+  /// Appends compact UTF-8 JSON bytes for `value` into a caller-supplied buffer backed by `alloc`.
+  ///
+  /// If serialization fails partway through, `out` is truncated back to its original length so no
+  /// partial JSON remains in the buffer.
+  ///
+  /// Requires the `std` feature because `serde_json::to_writer` writes through `std::io::Write`.
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "serde", feature = "std"))))]
+  pub fn encode_into<T: Serialize + ?Sized, A: Allocator>(
+    &self,
+    value: &T,
+    out: &mut Vec<u8, A>,
+  ) -> Result<(), JsonError> {
+    let original_len = out.len();
+    if let Err(err) = serde_json::to_writer(&mut *out, value) {
+      out.truncate(original_len);
+      return Err(JsonError::from(err));
+    }
+    Ok(())
+  }
+}
 
 #[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
 impl JsonCodec for SerdeJson {

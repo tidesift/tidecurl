@@ -240,6 +240,9 @@ pub mod u128_str_or_num {
 /// Preserves exact entry order and duplicate map keys via `Vec<(Self, Self)>` so inner
 /// `Deserialize` implementations enforce `strict-serde` duplicate/unknown-field rules identically
 /// to a streaming single-pass deserializer.
+///
+/// Remains backed by the global allocator because `serde::Deserialize` and `serde::de::Visitor`
+/// (`visit_string`, `visit_byte_buf`) are fixed to `Global`.
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(
   docsrs,
