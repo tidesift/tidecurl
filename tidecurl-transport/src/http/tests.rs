@@ -872,3 +872,107 @@ fn raw_and_failed_response_debug_redact_body_and_set_cookie() {
   assert!(!failed_dbg.contains("secret-cookie-gamma"));
   assert!(!failed_dbg.contains("secret-header-token"));
 }
+
+#[test]
+fn custom_allocator_http_options_request_response_and_failed_response() {
+  use std::alloc::System;
+
+  use tidecurl_utils::Utf8Bytes;
+
+  let long_ua = "tidecurl-custom-allocator-user-agent/1.0-exceeds-inline-threshold";
+  let opts = HttpClientOptions::new_in(&System)
+    .with_timeout(Duration::from_secs(5))
+    .with_connect_timeout(Duration::from_secs(2))
+    .with_user_agent(long_ua);
+  let _ = opts.allocator();
+  assert_eq!(opts.clone(), opts);
+  assert!(format!("{opts:?}").contains("HttpClientOptions"));
+  let resolved = opts.resolve().unwrap();
+  assert_eq!(resolved.user_agent(), Some(long_ua));
+  assert!(resolved.user_agent_allocator().is_some());
+  assert_eq!(resolved.clone(), resolved);
+
+  // Non-Clone `&mut System` works with `with_user_agent_utf8` and `resolve_in`.
+  let mut sys1 = System;
+  let mut sys2 = System;
+  let nc_opts = HttpClientOptions::new_in(&mut sys1)
+    .with_user_agent_utf8(Utf8Bytes::copy_from_str_in(long_ua, &mut sys2));
+  let nc_resolved = nc_opts.resolve_in(System).unwrap();
+  assert_eq!(nc_resolved.user_agent(), Some(long_ua));
+
+  #[cfg(feature = "ureq")]
+  {
+    let transport = UreqTransport::from_options(&opts).unwrap();
+    assert!(transport.default_headers().is_some());
+  }
+
+  #[cfg(feature = "reqwest")]
+  {
+    let transport = ReqwestTransport::from_options(&opts).unwrap();
+    assert!(transport.default_headers().is_some());
+  }
+
+  let long_url = "https://api.custom-allocator-http-request.example.com/v1/orders/batch";
+  let req = RawHttpRequest::post_in(
+    long_url,
+    EncodedBody::json_in(br#"{"symbol":"BTC-USD","side":"buy"}"#, &System),
+    &System,
+  );
+  assert_eq!(req.url(), long_url);
+  assert_eq!(req.clone(), req);
+  assert!(format!("{req:?}").contains("RawHttpRequest"));
+  let (method, url_utf8, _headers, body) = req.into_parts_utf8();
+  assert_eq!(method, HttpMethod::Post);
+  assert_eq!(url_utf8.as_str(), long_url);
+  assert!(body.is_json());
+
+  let get_req = RawHttpRequest::get_in(long_url, System);
+  let put_req = RawHttpRequest::put_in(long_url, EncodedBody::text_in(b"hi", System), System);
+  let del_req = RawHttpRequest::delete_in(long_url, System);
+  let patch_req = RawHttpRequest::patch_in(
+    long_url,
+    EncodedBody::form_url_encoded_in(b"a=1", System),
+    System,
+  );
+  let from_utf8 = RawHttpRequest::from_utf8_url(
+    HttpMethod::Head,
+    Utf8Bytes::copy_from_str_in(long_url, System),
+  );
+  assert_eq!(get_req.method(), HttpMethod::Get);
+  assert_eq!(put_req.method(), HttpMethod::Put);
+  assert_eq!(del_req.method(), HttpMethod::Delete);
+  assert_eq!(patch_req.method(), HttpMethod::Patch);
+  assert_eq!(from_utf8.method(), HttpMethod::Head);
+
+  let resp = RawHttpResponse::try_from_bytes_in(
+    StatusCode::TOO_MANY_REQUESTS,
+    Version::HTTP_11,
+    HeaderMap::new(),
+    br#"{"error":"rate_limited","retry_after":30}"#,
+    &System,
+  )
+  .unwrap();
+  let _ = resp.body_allocator();
+  assert_eq!(resp.clone(), resp);
+  let failed = resp
+    .decode_with(|_| Err::<(), _>(SampleDecodeError("throttled")))
+    .unwrap_err();
+  let _ = failed.allocator();
+  assert_eq!(failed.clone(), failed);
+  assert_eq!(failed.to_string(), "throttled (HTTP 429)");
+  let (err, recovered) = failed.into_parts();
+  assert_eq!(err, SampleDecodeError("throttled"));
+  assert_eq!(recovered.status_code(), 429);
+
+  let direct_resp = RawHttpResponse::from_bytes_in(
+    StatusCode::OK,
+    Version::HTTP_11,
+    HeaderMap::new(),
+    b"ok",
+    System,
+  );
+  let ok = direct_resp
+    .decode_with_in(System, |r| Ok::<_, SampleDecodeError>(r.body().len()))
+    .unwrap();
+  assert_eq!(*ok.body(), 2);
+}

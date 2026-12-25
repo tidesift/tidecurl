@@ -737,3 +737,61 @@ async fn tokio_tungstenite_connector_control_frames_timeout_tls_and_error_paths(
   assert!(custom_tls.connect(&tls_opts).await.is_err());
   tls_server.await.unwrap();
 }
+
+#[test]
+fn custom_allocator_ws_options_and_frames() {
+  use std::alloc::System;
+
+  use tidecurl_utils::{Utf8Bytes, ValidatedEndpoint};
+
+  let long_ws = "wss://stream.custom-allocator-ws-options.example.com/v1/marketdata?channel=book";
+  let opts = WsConnectOptions::new_in(long_ws, &System)
+    .with_url(long_ws)
+    .with_user_agent("tidecurl-ws-custom-allocator-agent/1.0-exceeds-inline")
+    .with_connect_timeout(Duration::from_secs(5));
+  let _ = opts.allocator();
+  assert_eq!(opts.clone(), opts);
+  assert!(!format!("{opts:?}").contains("marketdata"));
+
+  let resolved = opts.resolve().unwrap();
+  assert_eq!(resolved.ws_url(), long_ws);
+  assert!(resolved.endpoint().allocator().is_some());
+  assert_eq!(resolved.clone(), resolved);
+
+  let ep = ValidatedEndpoint::parse_ws_in(long_ws, System).unwrap();
+  let from_ep = WsConnectOptions::from_endpoint_in(ep, System)
+    .with_url_utf8(Utf8Bytes::copy_from_str_in(long_ws, System))
+    .with_user_agent_utf8(Utf8Bytes::copy_from_str_in(
+      "tidecurl-ws-custom-allocator-agent/2.0-exceeds-inline",
+      System,
+    ));
+  let resolved2 = from_ep.resolve_in(&System).unwrap();
+  assert_eq!(resolved2.ws_url(), long_ws);
+
+  let bin = WsFrame::try_binary_in(&[1_u8, 2, 3, 4], &System).unwrap();
+  let ping = WsFrame::try_ping_in(&[5_u8, 6], &System).unwrap();
+  let pong = WsFrame::try_pong_in(&[7_u8, 8], &System).unwrap();
+  assert!(bin.is_binary() && bin.allocator().is_some());
+  assert!(ping.is_ping() && ping.allocator().is_some());
+  assert!(pong.is_pong() && pong.allocator().is_some());
+  assert_eq!(bin.clone(), bin);
+  assert!(format!("{bin:?}").contains("Binary"));
+  assert_eq!(
+    WsFrame::binary_in(b"ab", System).unwrap_binary().as_slice(),
+    b"ab"
+  );
+  assert_eq!(
+    WsFrame::ping_in(b"p", System).unwrap_ping().as_slice(),
+    b"p"
+  );
+  assert_eq!(
+    WsFrame::pong_in(b"q", System).unwrap_pong().as_slice(),
+    b"q"
+  );
+  assert!(WsFrame::<System>::Close.allocator().is_none());
+  assert!(
+    WsFrame::<System>::Text(String::from("hi"))
+      .allocator()
+      .is_none()
+  );
+}
