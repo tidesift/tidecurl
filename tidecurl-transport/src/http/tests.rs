@@ -10,6 +10,19 @@ use super::*;
 
 #[test]
 fn http_options_validates_timeouts_headers_and_user_agent() {
+  let default_new = HttpClientOptions::new();
+  let default_trait = HttpClientOptions::default();
+  assert_eq!(default_new, default_trait);
+  assert_eq!(default_new.user_agent(), Some(crate::DEFAULT_USER_AGENT));
+  assert_eq!(
+    default_new.resolve().unwrap().user_agent(),
+    Some(crate::DEFAULT_USER_AGENT)
+  );
+  assert_eq!(
+    crate::DEFAULT_USER_AGENT,
+    concat!("tidecurl/", env!("CARGO_PKG_VERSION"))
+  );
+
   let err = HttpClientOptions::new()
     .with_timeout(Duration::ZERO)
     .resolve()
@@ -27,6 +40,12 @@ fn http_options_validates_timeouts_headers_and_user_agent() {
     err,
     HttpOptionsError::ZeroTimeout(TimeoutField::Connect)
   ));
+
+  let err = HttpClientOptions::new()
+    .with_user_agent("")
+    .resolve()
+    .unwrap_err();
+  assert!(err.is_empty_user_agent());
 
   let err = HttpClientOptions::new()
     .with_user_agent("   ")
@@ -118,6 +137,24 @@ fn raw_http_request_and_response_helpers_work() {
   assert_eq!(resp.retry_after_secs(), Some(42));
   assert_eq!(resp.header_str(&CONTENT_TYPE), Some(CONTENT_TYPE_JSON));
   assert_eq!(resp.into_body(), b"{\"error\":\"rate_limited\"}");
+}
+
+#[cfg(any(feature = "ureq", feature = "reqwest"))]
+fn wire_user_agent_headers(raw_request: &str) -> Vec<&str> {
+  let head = raw_request
+    .split_once("\r\n\r\n")
+    .map_or(raw_request, |(h, _)| h);
+  head
+    .split("\r\n")
+    .skip(1)
+    .filter_map(|line| {
+      let (name, value) = line.split_once(':')?;
+      name
+        .trim()
+        .eq_ignore_ascii_case("user-agent")
+        .then_some(value.trim())
+    })
+    .collect()
 }
 
 #[cfg(any(feature = "ureq", feature = "reqwest"))]
@@ -547,9 +584,28 @@ fn ureq_transport_constructors_accessors_and_edge_cases() {
     "explicit-ua"
   );
 
-  // Minimal options with no user-agent or headers yield `default_headers() == None`.
-  let bare = UreqTransport::from_options(&HttpClientOptions::new()).unwrap();
+  // Default options populate `DEFAULT_USER_AGENT` in default headers.
+  let with_default_ua = UreqTransport::from_options(&HttpClientOptions::new()).unwrap();
+  assert_eq!(
+    with_default_ua
+      .default_headers()
+      .unwrap()
+      .get(USER_AGENT)
+      .unwrap(),
+    crate::DEFAULT_USER_AGENT
+  );
+
+  // Explicit `without_user_agent()` with no other headers yields `default_headers() == None`.
+  let bare = UreqTransport::from_options(&HttpClientOptions::new().without_user_agent()).unwrap();
   assert!(bare.default_headers().is_none());
+
+  // Non-UTF-8 `User-Agent` default header falls back to `AutoHeaderValue::None` on agent config
+  // without panicking.
+  let non_utf8 = UreqTransport::from_options(
+    &HttpClientOptions::new().with_header(USER_AGENT, HeaderValue::from_bytes(&[0xff]).unwrap()),
+  )
+  .unwrap();
+  assert!(non_utf8.default_headers().is_some());
 
   // Invalid URI returns an HTTP error without panicking.
   assert!(
@@ -609,8 +665,23 @@ async fn reqwest_transport_constructors_accessors_and_edge_cases() {
     "explicit-ua"
   );
 
-  let bare = ReqwestTransport::from_options(
+  let with_default_ua = ReqwestTransport::from_options(
     &HttpClientOptions::new().with_connect_timeout(Duration::from_secs(3)),
+  )
+  .unwrap();
+  assert_eq!(
+    with_default_ua
+      .default_headers()
+      .unwrap()
+      .get(USER_AGENT)
+      .unwrap(),
+    crate::DEFAULT_USER_AGENT
+  );
+
+  let bare = ReqwestTransport::from_options(
+    &HttpClientOptions::new()
+      .with_connect_timeout(Duration::from_secs(3))
+      .without_user_agent(),
   )
   .unwrap();
   assert!(bare.default_headers().is_none());
@@ -643,6 +714,190 @@ async fn reqwest_transport_constructors_accessors_and_edge_cases() {
       .contains("content-type: application/custom")
   );
   assert!(raw.ends_with("k=v"));
+}
+
+#[cfg(feature = "ureq")]
+#[test]
+fn ureq_transport_user_agent_wire_behavior() {
+  use ::http::header::USER_AGENT;
+
+  let send_ok = |transport: &UreqTransport, req: RawHttpRequest| {
+    let resp = transport.send(req).unwrap();
+    assert_eq!(resp.status_code(), 200);
+  };
+
+  // 1. Default options (`HttpClientOptions::new()`) and `UreqTransport::new()` send
+  //    `DEFAULT_USER_AGENT` once.
+  for transport in [
+    UreqTransport::from_options(&HttpClientOptions::new()).unwrap(),
+    UreqTransport::new(),
+  ] {
+    let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+    send_ok(&transport, RawHttpRequest::get(format!("http://{addr}/ua")));
+    let raw = server.join().unwrap();
+    assert_eq!(wire_user_agent_headers(&raw), [crate::DEFAULT_USER_AGENT]);
+  }
+
+  // 2. Caller `with_user_agent(...)` arrives once.
+  let caller =
+    UreqTransport::from_options(&HttpClientOptions::new().with_user_agent("caller-ureq/1.0"))
+      .unwrap();
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  send_ok(&caller, RawHttpRequest::get(format!("http://{addr}/ua")));
+  let raw = server.join().unwrap();
+  assert_eq!(wire_user_agent_headers(&raw), ["caller-ureq/1.0"]);
+
+  // 3. Default header `User-Agent` wins over `DEFAULT_USER_AGENT` and explicit `with_user_agent`,
+  //    and arrives once.
+  for opts in [
+    HttpClientOptions::new().with_header(USER_AGENT, HeaderValue::from_static("default-hdr-ua/1")),
+    HttpClientOptions::new()
+      .with_user_agent("ignored-opt-ua/1")
+      .with_header(USER_AGENT, HeaderValue::from_static("default-hdr-ua/1")),
+  ] {
+    let transport = UreqTransport::from_options(&opts).unwrap();
+    let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+    send_ok(&transport, RawHttpRequest::get(format!("http://{addr}/ua")));
+    let raw = server.join().unwrap();
+    assert_eq!(wire_user_agent_headers(&raw), ["default-hdr-ua/1"]);
+  }
+
+  // 4. Per-request `User-Agent` wins over default header and option, and arrives once.
+  let default_hdr_transport = UreqTransport::from_options(
+    &HttpClientOptions::new()
+      .with_user_agent("opt-ua/1")
+      .with_header(USER_AGENT, HeaderValue::from_static("default-hdr-ua/1")),
+  )
+  .unwrap();
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  send_ok(
+    &default_hdr_transport,
+    RawHttpRequest::get(format!("http://{addr}/ua"))
+      .with_header(USER_AGENT, HeaderValue::from_static("request-ua/1")),
+  );
+  let raw = server.join().unwrap();
+  assert_eq!(wire_user_agent_headers(&raw), ["request-ua/1"]);
+
+  // 5. `without_user_agent()` sends no `User-Agent` header on the wire (both owned agent and
+  //    caller-supplied default agent, GET and POST).
+  let suppressed =
+    UreqTransport::from_options(&HttpClientOptions::new().without_user_agent()).unwrap();
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  send_ok(
+    &suppressed,
+    RawHttpRequest::get(format!("http://{addr}/ua")),
+  );
+  let raw = server.join().unwrap();
+  assert!(wire_user_agent_headers(&raw).is_empty(), "got {raw:?}");
+
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  send_ok(
+    &suppressed,
+    RawHttpRequest::post(
+      format!("http://{addr}/ua"),
+      EncodedBody::Text(b"hi".to_vec()),
+    ),
+  );
+  let raw = server.join().unwrap();
+  assert!(wire_user_agent_headers(&raw).is_empty(), "got {raw:?}");
+
+  let suppressed_with_agent = UreqTransport::from_options_with_agent(
+    ureq::Agent::new_with_defaults(),
+    &HttpClientOptions::new().without_user_agent(),
+  )
+  .unwrap();
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  send_ok(
+    &suppressed_with_agent,
+    RawHttpRequest::get(format!("http://{addr}/ua")),
+  );
+  let raw = server.join().unwrap();
+  assert!(wire_user_agent_headers(&raw).is_empty(), "got {raw:?}");
+}
+
+#[cfg(feature = "reqwest")]
+#[tokio::test]
+async fn reqwest_transport_user_agent_wire_behavior() {
+  use ::http::header::USER_AGENT;
+
+  // 1. Default options (`HttpClientOptions::new()`) and `ReqwestTransport::new()` send
+  //    `DEFAULT_USER_AGENT` once.
+  for transport in [
+    ReqwestTransport::from_options(&HttpClientOptions::new()).unwrap(),
+    ReqwestTransport::new(),
+  ] {
+    let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+    let resp = transport
+      .send(RawHttpRequest::get(format!("http://{addr}/ua")))
+      .await
+      .unwrap();
+    assert_eq!(resp.status_code(), 200);
+    let raw = server.join().unwrap();
+    assert_eq!(wire_user_agent_headers(&raw), [crate::DEFAULT_USER_AGENT]);
+  }
+
+  // 2. Caller `with_user_agent(...)` arrives once.
+  let caller =
+    ReqwestTransport::from_options(&HttpClientOptions::new().with_user_agent("caller-reqwest/1.0"))
+      .unwrap();
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  let resp = caller
+    .send(RawHttpRequest::get(format!("http://{addr}/ua")))
+    .await
+    .unwrap();
+  assert_eq!(resp.status_code(), 200);
+  let raw = server.join().unwrap();
+  assert_eq!(wire_user_agent_headers(&raw), ["caller-reqwest/1.0"]);
+
+  // 3. Default header `User-Agent` wins over `DEFAULT_USER_AGENT` and explicit `with_user_agent`,
+  //    and arrives once.
+  for opts in [
+    HttpClientOptions::new().with_header(USER_AGENT, HeaderValue::from_static("default-hdr-ua/1")),
+    HttpClientOptions::new()
+      .with_user_agent("ignored-opt-ua/1")
+      .with_header(USER_AGENT, HeaderValue::from_static("default-hdr-ua/1")),
+  ] {
+    let transport = ReqwestTransport::from_options(&opts).unwrap();
+    let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+    let resp = transport
+      .send(RawHttpRequest::get(format!("http://{addr}/ua")))
+      .await
+      .unwrap();
+    assert_eq!(resp.status_code(), 200);
+    let raw = server.join().unwrap();
+    assert_eq!(wire_user_agent_headers(&raw), ["default-hdr-ua/1"]);
+  }
+
+  // 4. Per-request `User-Agent` wins over default header and option, and arrives once.
+  let default_hdr_transport = ReqwestTransport::from_options(
+    &HttpClientOptions::new()
+      .with_user_agent("opt-ua/1")
+      .with_header(USER_AGENT, HeaderValue::from_static("default-hdr-ua/1")),
+  )
+  .unwrap();
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  let resp = default_hdr_transport
+    .send(
+      RawHttpRequest::get(format!("http://{addr}/ua"))
+        .with_header(USER_AGENT, HeaderValue::from_static("request-ua/1")),
+    )
+    .await
+    .unwrap();
+  assert_eq!(resp.status_code(), 200);
+  let raw = server.join().unwrap();
+  assert_eq!(wire_user_agent_headers(&raw), ["request-ua/1"]);
+
+  // 5. `without_user_agent()` sends no `User-Agent` header on the wire.
+  let suppressed =
+    ReqwestTransport::from_options(&HttpClientOptions::new().without_user_agent()).unwrap();
+  let (addr, server) = spawn_single_response_http_server("200 OK", "", "ok");
+  let resp = suppressed
+    .send(RawHttpRequest::get(format!("http://{addr}/ua")))
+    .await
+    .unwrap();
+  assert_eq!(resp.status_code(), 200);
+  let raw = server.join().unwrap();
+  assert!(wire_user_agent_headers(&raw).is_empty(), "got {raw:?}");
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -880,7 +1135,9 @@ fn custom_allocator_http_options_request_response_and_failed_response() {
   use tidecurl_utils::Utf8Bytes;
 
   let long_ua = "tidecurl-custom-allocator-user-agent/1.0-exceeds-inline-threshold";
-  let opts = HttpClientOptions::new_in(&System)
+  let default_opts = HttpClientOptions::new_in(&System);
+  assert_eq!(default_opts.user_agent(), Some(crate::DEFAULT_USER_AGENT));
+  let opts = default_opts
     .with_timeout(Duration::from_secs(5))
     .with_connect_timeout(Duration::from_secs(2))
     .with_user_agent(long_ua);
@@ -892,13 +1149,11 @@ fn custom_allocator_http_options_request_response_and_failed_response() {
   assert!(resolved.user_agent_allocator().is_some());
   assert_eq!(resolved.clone(), resolved);
 
-  // Non-Clone `&mut System` works with `with_user_agent_utf8` and `resolve_in`.
-  let mut sys1 = System;
-  let mut sys2 = System;
-  let nc_opts = HttpClientOptions::new_in(&mut sys1)
-    .with_user_agent_utf8(Utf8Bytes::copy_from_str_in(long_ua, &mut sys2));
-  let nc_resolved = nc_opts.resolve_in(System).unwrap();
-  assert_eq!(nc_resolved.user_agent(), Some(long_ua));
+  // `with_user_agent_utf8` and cross-allocator `resolve_in` move the `User-Agent` between allocators.
+  let cross_opts = HttpClientOptions::new_in(&System)
+    .with_user_agent_utf8(Utf8Bytes::copy_from_str_in(long_ua, &System));
+  let cross_resolved = cross_opts.resolve_in(System).unwrap();
+  assert_eq!(cross_resolved.user_agent(), Some(long_ua));
 
   #[cfg(feature = "ureq")]
   {

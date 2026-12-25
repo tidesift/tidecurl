@@ -44,6 +44,24 @@ fn reconnect_policy_validation_and_backoff_math() {
 
 #[test]
 fn ws_connect_options_validates_redacts_and_merges_headers() {
+  let default_opts = WsConnectOptions::new("wss://example.invalid/ws");
+  assert_eq!(default_opts.user_agent(), Some(crate::DEFAULT_USER_AGENT));
+  let default_resolved = default_opts.resolve().unwrap();
+  assert_eq!(
+    default_resolved.user_agent(),
+    Some(crate::DEFAULT_USER_AGENT)
+  );
+  let default_headers = default_resolved.build_handshake_headers();
+  assert_eq!(
+    default_headers.get_all(USER_AGENT).iter().count(),
+    1,
+    "default handshake headers should carry exactly one User-Agent"
+  );
+  assert_eq!(
+    default_headers.get(USER_AGENT).unwrap(),
+    crate::DEFAULT_USER_AGENT
+  );
+
   let err = WsConnectOptions::new("https://example.invalid/ws")
     .resolve()
     .unwrap_err();
@@ -66,6 +84,12 @@ fn ws_connect_options_validates_redacts_and_merges_headers() {
     err,
     WsOptionsError::ZeroTimeout(WsTimeoutField::Read)
   ));
+
+  let err = WsConnectOptions::new("wss://example.invalid/ws")
+    .with_user_agent("")
+    .resolve()
+    .unwrap_err();
+  assert!(err.is_empty_user_agent());
 
   let err = WsConnectOptions::new("wss://example.invalid/ws")
     .with_user_agent("   ")
@@ -289,7 +313,9 @@ fn ws_options_full_builders_accessors_and_errors() {
   assert_eq!(exp.max_attempts(), None);
 
   let ep = ValidatedEndpoint::parse_ws("wss://initial.example.invalid/ws").unwrap();
-  let mut opts = WsConnectOptions::from_endpoint(ep)
+  let from_ep = WsConnectOptions::from_endpoint(ep);
+  assert_eq!(from_ep.user_agent(), Some(crate::DEFAULT_USER_AGENT));
+  let mut opts = from_ep
     .with_url("ws://127.0.0.1:9001/ws")
     .with_connect_timeout(Duration::from_secs(4))
     .with_read_timeout(Duration::from_secs(2))
@@ -745,7 +771,10 @@ fn custom_allocator_ws_options_and_frames() {
   use tidecurl_utils::{Utf8Bytes, ValidatedEndpoint};
 
   let long_ws = "wss://stream.custom-allocator-ws-options.example.com/v1/marketdata?channel=book";
-  let opts = WsConnectOptions::new_in(long_ws, &System)
+  let default_opts = WsConnectOptions::new_in(long_ws, &System);
+  assert_eq!(default_opts.user_agent(), Some(crate::DEFAULT_USER_AGENT));
+
+  let opts = default_opts
     .with_url(long_ws)
     .with_user_agent("tidecurl-ws-custom-allocator-agent/1.0-exceeds-inline")
     .with_connect_timeout(Duration::from_secs(5));
@@ -759,7 +788,9 @@ fn custom_allocator_ws_options_and_frames() {
   assert_eq!(resolved.clone(), resolved);
 
   let ep = ValidatedEndpoint::parse_ws_in(long_ws, System).unwrap();
-  let from_ep = WsConnectOptions::from_endpoint_in(ep, System)
+  let from_ep = WsConnectOptions::from_endpoint_in(ep, System);
+  assert_eq!(from_ep.user_agent(), Some(crate::DEFAULT_USER_AGENT));
+  let from_ep = from_ep
     .with_url_utf8(Utf8Bytes::copy_from_str_in(long_ws, System))
     .with_user_agent_utf8(Utf8Bytes::copy_from_str_in(
       "tidecurl-ws-custom-allocator-agent/2.0-exceeds-inline",
@@ -794,4 +825,157 @@ fn custom_allocator_ws_options_and_frames() {
       .allocator()
       .is_none()
   );
+}
+
+#[cfg(feature = "tungstenite")]
+#[test]
+fn tungstenite_connector_user_agent_wire_behavior() {
+  use std::{net::TcpListener, sync::mpsc, thread};
+
+  use ::http::HeaderValue;
+  use tungstenite::handshake::server::{Request, Response};
+
+  let capture_user_agents = |build_opts: fn(String) -> WsConnectOptions| -> Vec<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let (tx, rx) = mpsc::channel();
+      let mut ws = tungstenite::accept_hdr(stream, move |req: &Request, resp: Response| {
+        let uas: Vec<String> = req
+          .headers()
+          .get_all(USER_AGENT)
+          .iter()
+          .map(|v| v.to_str().unwrap().to_owned())
+          .collect();
+        tx.send(uas).unwrap();
+        Ok(resp)
+      })
+      .unwrap();
+      let _ = ws.read();
+      rx.recv().unwrap()
+    });
+
+    let opts = build_opts(format!("ws://{addr}/ua"))
+      .with_connect_timeout(Duration::from_secs(5))
+      .resolve()
+      .unwrap();
+    let connector = TungsteniteConnector::new();
+    let mut transport = connector.connect(&opts).unwrap();
+    let _ = transport.close();
+    drop(transport);
+    server.join().unwrap()
+  };
+
+  // 1. Default (`WsConnectOptions::new`) sends `DEFAULT_USER_AGENT` once.
+  assert_eq!(
+    capture_user_agents(WsConnectOptions::new),
+    [crate::DEFAULT_USER_AGENT]
+  );
+
+  // 2. Caller `with_user_agent(...)` arrives once.
+  assert_eq!(
+    capture_user_agents(|url| WsConnectOptions::new(url).with_user_agent("caller-ws-sync/1.0")),
+    ["caller-ws-sync/1.0"]
+  );
+
+  // 3. Default header `User-Agent` wins over `DEFAULT_USER_AGENT` and explicit `with_user_agent`,
+  //    and arrives once.
+  assert_eq!(
+    capture_user_agents(|url| {
+      WsConnectOptions::new(url).with_header(USER_AGENT, HeaderValue::from_static("hdr-ws-sync/1"))
+    }),
+    ["hdr-ws-sync/1"]
+  );
+  assert_eq!(
+    capture_user_agents(|url| {
+      WsConnectOptions::new(url)
+        .with_user_agent("ignored-ws-ua/1")
+        .with_header(USER_AGENT, HeaderValue::from_static("hdr-ws-sync/1"))
+    }),
+    ["hdr-ws-sync/1"]
+  );
+
+  // 4. `without_user_agent()` sends no `User-Agent` header on the wire.
+  let without = capture_user_agents(|url| WsConnectOptions::new(url).without_user_agent());
+  assert!(without.is_empty(), "got {without:?}");
+}
+
+#[cfg(feature = "tokio-tungstenite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokio_tungstenite_connector_user_agent_wire_behavior() {
+  use ::http::HeaderValue;
+  use futures_util::StreamExt as _;
+  use tokio::{net::TcpListener, sync::oneshot};
+  use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+  async fn capture_user_agents(build_opts: fn(String) -> WsConnectOptions) -> Vec<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let (tx, rx) = oneshot::channel();
+      let mut ws =
+        tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| {
+          let uas: Vec<String> = req
+            .headers()
+            .get_all(USER_AGENT)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+          tx.send(uas).unwrap();
+          Ok(resp)
+        })
+        .await
+        .unwrap();
+      let _ = ws.next().await;
+      rx.await.unwrap()
+    });
+
+    let opts = build_opts(format!("ws://{addr}/ua"))
+      .with_connect_timeout(Duration::from_secs(5))
+      .resolve()
+      .unwrap();
+    let connector = TokioTungsteniteConnector::new();
+    let mut transport = connector.connect(&opts).await.unwrap();
+    let _ = transport.close().await;
+    drop(transport);
+    server.await.unwrap()
+  }
+
+  // 1. Default (`WsConnectOptions::new`) sends `DEFAULT_USER_AGENT` once.
+  assert_eq!(
+    capture_user_agents(WsConnectOptions::new).await,
+    [crate::DEFAULT_USER_AGENT]
+  );
+
+  // 2. Caller `with_user_agent(...)` arrives once.
+  assert_eq!(
+    capture_user_agents(|url| WsConnectOptions::new(url).with_user_agent("caller-ws-async/1.0"))
+      .await,
+    ["caller-ws-async/1.0"]
+  );
+
+  // 3. Default header `User-Agent` wins over `DEFAULT_USER_AGENT` and explicit `with_user_agent`,
+  //    and arrives once.
+  assert_eq!(
+    capture_user_agents(|url| {
+      WsConnectOptions::new(url).with_header(USER_AGENT, HeaderValue::from_static("hdr-ws-async/1"))
+    })
+    .await,
+    ["hdr-ws-async/1"]
+  );
+  assert_eq!(
+    capture_user_agents(|url| {
+      WsConnectOptions::new(url)
+        .with_user_agent("ignored-ws-ua/1")
+        .with_header(USER_AGENT, HeaderValue::from_static("hdr-ws-async/1"))
+    })
+    .await,
+    ["hdr-ws-async/1"]
+  );
+
+  // 4. `without_user_agent()` sends no `User-Agent` header on the wire.
+  let without = capture_user_agents(|url| WsConnectOptions::new(url).without_user_agent()).await;
+  assert!(without.is_empty(), "got {without:?}");
 }

@@ -8,6 +8,8 @@ use ::http::{
 use reqwest::Client;
 use tidecurl_utils::EncodedBody;
 
+use crate::DEFAULT_USER_AGENT;
+
 use super::{
   AsyncHttpTransport, BoxHttpFuture, HttpClientOptions, HttpOptionsError, RawHttpRequest,
   RawHttpResponse, ResolvedHttpClientOptions, apply_default_headers, to_http_method,
@@ -32,12 +34,16 @@ impl Default for ReqwestTransport {
 }
 
 impl ReqwestTransport {
-  /// Creates a [`ReqwestTransport`] using `reqwest`'s default client configuration and no default
-  /// headers.
+  /// Creates a [`ReqwestTransport`] using [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) and
+  /// no additional default headers.
   #[inline]
   pub fn new() -> Self {
+    let client = Client::builder()
+      .user_agent(HeaderValue::from_static(DEFAULT_USER_AGENT))
+      .build()
+      .expect("ReqwestTransport::new()");
     Self {
-      client: Client::new(),
+      client,
       default_headers: None,
     }
   }
@@ -71,7 +77,9 @@ impl ReqwestTransport {
     if let Some(connect_timeout) = resolved.connect_timeout() {
       builder = builder.connect_timeout(connect_timeout);
     }
-    if let Some(user_agent) = resolved.user_agent() {
+    if let Some(user_agent) = resolved.default_headers().get(USER_AGENT) {
+      builder = builder.user_agent(user_agent.clone());
+    } else if let Some(user_agent) = resolved.user_agent() {
       builder = builder.user_agent(user_agent);
     }
     let client = builder.build()?;

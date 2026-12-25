@@ -70,7 +70,7 @@ fn options_and_ws_frames_allocate_exclusively_in_caller_allocator() {
     let http_opts = HttpClientOptions::new_in(Global).with_user_agent(LONG_UA);
     let _ = http_opts.clone();
 
-    let ws_opts = WsConnectOptions::new_in(LONG_WS_URL, Global);
+    let ws_opts = WsConnectOptions::new_in(LONG_WS_URL, Global).without_user_agent();
     let _ = ws_opts.resolve().unwrap();
 
     let bin = WsFrame::binary_in(LONG_BODY, Global);
@@ -86,7 +86,7 @@ fn options_and_ws_frames_allocate_exclusively_in_caller_allocator() {
     assert_eq!(http_opts.clone().user_agent(), Some(LONG_UA));
 
     // Resolving a WebSocket endpoint without headers or User-Agent allocates solely in `&System`.
-    let ws_opts = WsConnectOptions::new_in(LONG_WS_URL, &System);
+    let ws_opts = WsConnectOptions::new_in(LONG_WS_URL, &System).without_user_agent();
     let resolved = ws_opts.resolve().unwrap();
     assert_eq!(resolved.ws_url(), LONG_WS_URL);
 

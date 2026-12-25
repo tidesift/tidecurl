@@ -7,6 +7,10 @@
 /// The version of this crate, as `Cargo.toml` declares it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Default `User-Agent` header value attached to outgoing HTTP and WebSocket requests
+/// (`tidecurl/<version>`).
+pub const DEFAULT_USER_AGENT: &str = concat!("tidecurl/", env!("CARGO_PKG_VERSION"));
+
 /// Re-exported standard allocator trait and error type from `core::alloc`.
 pub use core::alloc::{AllocError, Allocator};
 /// Re-exported default global allocator from `std::alloc`.

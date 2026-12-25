@@ -9,6 +9,8 @@ use packvec::Utf8Bytes;
 use tidecurl_utils::{EndpointUrlError, ValidatedEndpoint};
 use vitrina::View;
 
+use crate::DEFAULT_USER_AGENT;
+
 /// Default TCP/TLS + WebSocket handshake timeout (`10` seconds).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -257,13 +259,15 @@ impl<A: Allocator> fmt::Debug for WsConnectOptions<A> {
 
 impl WsConnectOptions {
   /// Creates WebSocket connection options targeting a raw `ws://` or `wss://` URL string,
-  /// validated when [`resolve`](Self::resolve) is called.
+  /// starting with [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) and validated when
+  /// [`resolve`](Self::resolve) is called.
   #[inline]
   pub fn new(url: impl AsRef<str>) -> Self {
     Self::new_in(url, Global)
   }
 
-  /// Creates WebSocket connection options from an already validated [`ValidatedEndpoint`].
+  /// Creates WebSocket connection options from an already validated [`ValidatedEndpoint`],
+  /// starting with [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT).
   #[inline]
   pub fn from_endpoint(endpoint: ValidatedEndpoint) -> Self {
     Self::from_endpoint_in(endpoint, Global)
@@ -271,7 +275,8 @@ impl WsConnectOptions {
 }
 
 impl<A: Allocator> WsConnectOptions<A> {
-  /// Creates WebSocket connection options targeting `url`, allocating string storage in `alloc`.
+  /// Creates WebSocket connection options targeting `url`, starting with
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) and allocating string storage in `alloc`.
   #[inline]
   pub fn new_in(url: impl AsRef<str>, alloc: A) -> Self
   where
@@ -282,20 +287,27 @@ impl<A: Allocator> WsConnectOptions<A> {
   }
 
   /// Creates WebSocket connection options from an already validated [`ValidatedEndpoint`] without
-  /// copying its URL buffer, using `alloc` for subsequent string updates.
+  /// copying its URL buffer, starting with [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) and
+  /// using `alloc` for subsequent string updates.
   #[inline]
-  pub fn from_endpoint_in(endpoint: ValidatedEndpoint<A>, alloc: A) -> Self {
+  pub fn from_endpoint_in(endpoint: ValidatedEndpoint<A>, alloc: A) -> Self
+  where
+    A: Clone,
+  {
     Self::from_utf8_in(endpoint.into_utf8_bytes(), alloc)
   }
 
   #[inline]
-  fn from_utf8_in(url: Utf8Bytes<A>, alloc: A) -> Self {
+  fn from_utf8_in(url: Utf8Bytes<A>, alloc: A) -> Self
+  where
+    A: Clone,
+  {
     Self {
       url,
       default_headers: HeaderMap::new(),
       connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
       read_timeout: None,
-      user_agent: None,
+      user_agent: Some(Utf8Bytes::from_static_in(DEFAULT_USER_AGENT, alloc.clone())),
       reconnect: ReconnectPolicy::disabled(),
       event_buffer: DEFAULT_EVENT_BUFFER,
       alloc,
@@ -440,13 +452,14 @@ impl<A: Allocator> WsConnectOptions<A> {
     self
   }
 
-  /// Returns the configured custom `User-Agent` string, if any.
+  /// Returns the configured `User-Agent` string, if any (defaults to
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT)).
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()
   }
 
-  /// Sets a custom `User-Agent` header on the WebSocket upgrade handshake, allocated in `self`'s
+  /// Sets the `User-Agent` header on the WebSocket upgrade handshake, allocated in `self`'s
   /// allocator.
   #[must_use]
   #[inline]
@@ -470,7 +483,8 @@ impl<A: Allocator> WsConnectOptions<A> {
     self
   }
 
-  /// Clears any configured custom `User-Agent`.
+  /// Suppresses the `User-Agent` option so no `User-Agent` header is sent on the upgrade handshake
+  /// unless supplied via default headers.
   #[must_use]
   #[inline]
   pub fn without_user_agent(mut self) -> Self {
@@ -644,7 +658,7 @@ impl<A: Allocator> ResolvedWsConnectOptions<A> {
     self.read_timeout
   }
 
-  /// Returns the validated, trimmed custom `User-Agent` string, if configured.
+  /// Returns the validated, trimmed `User-Agent` string, if configured.
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()

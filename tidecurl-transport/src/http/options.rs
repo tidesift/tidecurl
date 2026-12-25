@@ -8,6 +8,8 @@ use ::http::{
 use packvec::Utf8Bytes;
 use vitrina::View;
 
+use crate::DEFAULT_USER_AGENT;
+
 /// Identifies which timeout field in [`HttpClientOptions`] was invalid.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, View)]
 #[view(view = copy, as_str(attrs(inline)), display, is(attrs(inline)))]
@@ -60,10 +62,12 @@ pub enum HttpOptionsError {
 ///
 /// Header precedence on outgoing requests (highest to lowest):
 /// 1. Per-request headers on [`RawHttpRequest`](super::RawHttpRequest)
-/// 2. Default headers configured here (for example `Authorization` or `x-api-key`)
-/// 3. Implicit `Content-Type` derived from non-empty [`tidecurl_utils::EncodedBody`]
+/// 2. Default headers configured here (for example `Authorization`, `x-api-key`, or an explicit
+///    `User-Agent`)
+/// 3. The `user_agent` option (defaults to [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT))
+/// 4. Implicit `Content-Type` derived from non-empty [`tidecurl_utils::EncodedBody`]
 ///
-/// The custom `User-Agent` string allocates through `A`. `default_headers` uses `http::HeaderMap`,
+/// The `User-Agent` string allocates through `A`. `default_headers` uses `http::HeaderMap`,
 /// which allocates on `Global` once headers are inserted (an empty `HeaderMap` does not allocate).
 pub struct HttpClientOptions<A: Allocator = Global> {
   default_headers: HeaderMap,
@@ -110,28 +114,32 @@ impl<A: Allocator> Eq for HttpClientOptions<A> {}
 impl Default for HttpClientOptions {
   #[inline]
   fn default() -> Self {
-    Self::new_in(Global)
+    Self::new()
   }
 }
 
 impl HttpClientOptions {
-  /// Creates deterministic default HTTP client options with no timeouts, headers, or custom
-  /// `User-Agent`.
+  /// Creates default HTTP client options with no timeouts or extra headers and
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) as the `User-Agent`.
   #[inline]
   pub fn new() -> Self {
-    Self::default()
+    Self::new_in(Global)
   }
 }
 
 impl<A: Allocator> HttpClientOptions<A> {
-  /// Creates deterministic default HTTP client options backed by `alloc`.
+  /// Creates deterministic default HTTP client options backed by `alloc`, with
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) as the `User-Agent`.
   #[inline]
-  pub fn new_in(alloc: A) -> Self {
+  pub fn new_in(alloc: A) -> Self
+  where
+    A: Clone,
+  {
     Self {
       default_headers: HeaderMap::new(),
       timeout: None,
       connect_timeout: None,
-      user_agent: None,
+      user_agent: Some(Utf8Bytes::from_static_in(DEFAULT_USER_AGENT, alloc.clone())),
       alloc,
     }
   }
@@ -198,13 +206,14 @@ impl<A: Allocator> HttpClientOptions<A> {
     self
   }
 
-  /// Returns the configured custom `User-Agent` string, if any.
+  /// Returns the configured `User-Agent` string, if any (defaults to
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT)).
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()
   }
 
-  /// Sets a custom `User-Agent` string attached to outgoing requests, allocated in `self`'s
+  /// Sets the `User-Agent` string attached to outgoing requests, allocated in `self`'s
   /// allocator.
   #[must_use]
   #[inline]
@@ -228,7 +237,8 @@ impl<A: Allocator> HttpClientOptions<A> {
     self
   }
 
-  /// Clears any configured custom `User-Agent`.
+  /// Suppresses the `User-Agent` option so no `User-Agent` header is sent unless supplied via
+  /// default or per-request headers.
   #[must_use]
   #[inline]
   pub fn without_user_agent(mut self) -> Self {
@@ -393,7 +403,7 @@ impl<A: Allocator> ResolvedHttpClientOptions<A> {
     self.connect_timeout
   }
 
-  /// Returns the validated, trimmed custom `User-Agent` string, if configured.
+  /// Returns the validated, trimmed `User-Agent` string, if configured.
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()
