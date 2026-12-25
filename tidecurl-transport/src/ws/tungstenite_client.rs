@@ -1,4 +1,4 @@
-use core::time::Duration;
+use core::{fmt, time::Duration};
 use std::{
   net::{TcpStream, ToSocketAddrs},
   sync::Arc,
@@ -6,12 +6,27 @@ use std::{
 
 use rustls::ClientConfig;
 
-use super::{ResolvedWsConnectOptions, SyncWsConnector, SyncWsTransport, WsFrame};
+use super::{ResolvedWsConnectOptions, SyncWsConnector, SyncWsTransport, WsEnd, WsFrame};
 
 /// Synchronous [`SyncWsTransport`] backed by `tungstenite` + `rustls` (`webpki-roots`).
-#[derive(Debug)]
+///
+/// `Debug` output omits handshake headers (printing only the status and header count) so sensitive
+/// headers such as `set-cookie` are never leaked into logs.
 pub struct TungsteniteTransport {
   socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+  handshake: ::http::Response<()>,
+  end: Option<WsEnd>,
+}
+
+impl fmt::Debug for TungsteniteTransport {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("TungsteniteTransport")
+      .field("socket", &self.socket)
+      .field("handshake_status", &self.handshake.status())
+      .field("handshake_headers_len", &self.handshake.headers().len())
+      .field("end", &self.end)
+      .finish()
+  }
 }
 
 impl TungsteniteTransport {
@@ -39,7 +54,11 @@ impl SyncWsTransport for TungsteniteTransport {
     loop {
       match self.socket.read() {
         Ok(msg) => {
-          if let Some(frame) = super::tls::tungstenite_to_frame(msg) {
+          let (frame, end) = super::tls::tungstenite_to_frame(msg);
+          if let Some(end) = end {
+            self.end = Some(end);
+          }
+          if let Some(frame) = frame {
             return Ok(Some(frame));
           }
         }
@@ -52,9 +71,23 @@ impl SyncWsTransport for TungsteniteTransport {
           return Ok(None);
         }
         Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+          if self.end.is_none() {
+            self.end = Some(WsEnd::Eof);
+          }
           return Ok(Some(WsFrame::Close));
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+          if matches!(
+            err,
+            tungstenite::Error::Protocol(
+              tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+            )
+          ) && self.end.is_none()
+          {
+            self.end = Some(WsEnd::Eof);
+          }
+          return Err(err);
+        }
       }
     }
   }
@@ -66,6 +99,14 @@ impl SyncWsTransport for TungsteniteTransport {
       }
       Err(err) => Err(err),
     }
+  }
+
+  fn handshake(&self) -> Option<&::http::Response<()>> {
+    Some(&self.handshake)
+  }
+
+  fn end(&self) -> Option<&WsEnd> {
+    self.end.as_ref()
   }
 }
 
@@ -161,14 +202,14 @@ impl SyncWsConnector for TungsteniteConnector {
       tungstenite::Connector::Plain
     };
 
-    let (socket, _response) = tungstenite::client_tls_with_config(req, tcp, None, Some(connector))
+    let (socket, response) = tungstenite::client_tls_with_config(req, tcp, None, Some(connector))
       .map_err(|err| match err {
-        tungstenite::HandshakeError::Failure(inner) => inner,
-        tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::Io(std::io::Error::new(
-          std::io::ErrorKind::WouldBlock,
-          "WebSocket handshake interrupted",
-        )),
-      })?;
+      tungstenite::HandshakeError::Failure(inner) => inner,
+      tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "WebSocket handshake interrupted",
+      )),
+    })?;
 
     // Clear write timeout after handshake so subsequent large writes do not trip the handshake deadline.
     match socket.get_ref() {
@@ -181,6 +222,10 @@ impl SyncWsConnector for TungsteniteConnector {
       _ => {}
     }
 
-    Ok(TungsteniteTransport { socket })
+    Ok(TungsteniteTransport {
+      socket,
+      handshake: response.map(|_| ()),
+      end: None,
+    })
   }
 }

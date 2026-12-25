@@ -29,7 +29,8 @@ pub use tls::shared_rustls_config;
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio-tungstenite")))]
 pub use tokio_tungstenite_client::{TokioTungsteniteConnector, TokioTungsteniteTransport};
 pub use transport::{
-  AsyncWsConnector, AsyncWsTransport, BoxWsFuture, SyncWsConnector, SyncWsTransport, WsFrame,
+  AsyncWsConnector, AsyncWsTransport, BoxWsFuture, SyncWsConnector, SyncWsTransport, WsCloseFrame,
+  WsEnd, WsFrame,
 };
 #[cfg(feature = "tungstenite")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tungstenite")))]

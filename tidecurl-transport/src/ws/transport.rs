@@ -21,6 +21,27 @@ pub enum WsFrame {
   Close,
 }
 
+/// A close frame that the peer has sent (RFC 6455, section 5.5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, View)]
+#[view(new(attrs(inline)), get(attrs(inline)))]
+pub struct WsCloseFrame {
+  /// The status code; `1005` if the frame had none.
+  code: u16,
+  /// The reason, often empty.
+  reason: String,
+}
+
+/// How a connection ended.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, View)]
+#[view(is(attrs(inline)), unwrap(attrs(inline)), try_unwrap(attrs(inline)))]
+#[non_exhaustive]
+pub enum WsEnd {
+  /// The peer sent a close frame.
+  Frame(WsCloseFrame),
+  /// The byte stream ended without a close frame.
+  Eof,
+}
+
 /// Synchronous WebSocket transport abstraction consumed by blocking venue WebSocket clients.
 pub trait SyncWsTransport {
   /// Transport-specific error type.
@@ -37,6 +58,17 @@ pub trait SyncWsTransport {
 
   /// Initiates a clean WebSocket close handshake.
   fn close(&mut self) -> Result<(), Self::Error>;
+
+  /// The answer to the upgrade request: status, version and headers. `None` if the transport
+  /// does not keep it.
+  fn handshake(&self) -> Option<&::http::Response<()>> {
+    None
+  }
+
+  /// How the connection ended. `None` while it lives, and if the transport cannot tell.
+  fn end(&self) -> Option<&WsEnd> {
+    None
+  }
 }
 
 /// Factory establishing synchronous [`SyncWsTransport`] connections from
@@ -71,6 +103,17 @@ pub trait AsyncWsTransport: Send {
 
   /// Initiates a clean WebSocket close handshake asynchronously.
   fn close(&mut self) -> BoxWsFuture<'_, Result<(), Self::Error>>;
+
+  /// The answer to the upgrade request: status, version and headers. `None` if the transport
+  /// does not keep it.
+  fn handshake(&self) -> Option<&::http::Response<()>> {
+    None
+  }
+
+  /// How the connection ended. `None` while it lives, and if the transport cannot tell.
+  fn end(&self) -> Option<&WsEnd> {
+    None
+  }
 }
 
 /// Factory establishing asynchronous [`AsyncWsTransport`] connections from
