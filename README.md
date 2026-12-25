@@ -37,7 +37,7 @@ Pure `no_std` protocol primitives shared across every venue SDK, plus a feature-
 
 ## Status
 
-**Pre-release (`0.0.1`).** Under active development; the public API may change before `1.0`.
+**Pre-release (`0.0.2`).** Under active development; the public API may change before `1.0`.
 
 ## MSRV
 
