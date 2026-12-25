@@ -88,6 +88,11 @@ impl ReqwestTransport {
 
   /// Validates `options` and constructs a [`ReqwestTransport`] reusing a caller-supplied
   /// [`reqwest::Client`].
+  ///
+  /// Outgoing requests send the `User-Agent` from `options` (`tidecurl/<version>` unless changed)
+  /// in place of any `User-Agent` configured on `client`. Callers that want to keep their own
+  /// value should pass it with [`HttpClientOptions::with_user_agent`]; [`Self::with_client`]
+  /// leaves `client`'s configuration unchanged.
   pub fn from_options_with_client<A: Allocator>(
     client: Client,
     options: &HttpClientOptions<A>,
@@ -98,6 +103,11 @@ impl ReqwestTransport {
 
   /// Constructs a [`ReqwestTransport`] from a caller-supplied [`reqwest::Client`] and already
   /// validated [`ResolvedHttpClientOptions`].
+  ///
+  /// Outgoing requests send the `User-Agent` from `resolved` (`tidecurl/<version>` unless changed)
+  /// in place of any `User-Agent` configured on `client`. Callers that want to keep their own
+  /// value should pass it with [`HttpClientOptions::with_user_agent`]; [`Self::with_client`]
+  /// leaves `client`'s configuration unchanged.
   pub fn from_resolved_with_client<A: Allocator>(
     client: Client,
     resolved: &ResolvedHttpClientOptions<A>,

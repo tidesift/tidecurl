@@ -90,6 +90,11 @@ impl UreqTransport {
 
   /// Validates `options` and constructs a [`UreqTransport`] reusing a caller-supplied
   /// [`ureq::Agent`].
+  ///
+  /// Outgoing requests send the `User-Agent` from `options` (`tidecurl/<version>` unless changed)
+  /// in place of any `User-Agent` configured on `agent`. Callers that want to keep their own
+  /// value should pass it with [`HttpClientOptions::with_user_agent`]; [`Self::with_agent`]
+  /// leaves `agent`'s configuration unchanged.
   pub fn from_options_with_agent<A: Allocator>(
     agent: Agent,
     options: &HttpClientOptions<A>,
@@ -100,6 +105,11 @@ impl UreqTransport {
 
   /// Constructs a [`UreqTransport`] from a caller-supplied [`ureq::Agent`] and already validated
   /// [`ResolvedHttpClientOptions`].
+  ///
+  /// Outgoing requests send the `User-Agent` from `resolved` (`tidecurl/<version>` unless changed)
+  /// in place of any `User-Agent` configured on `agent`. Callers that want to keep their own
+  /// value should pass it with [`HttpClientOptions::with_user_agent`]; [`Self::with_agent`]
+  /// leaves `agent`'s configuration unchanged.
   pub fn from_resolved_with_agent<A: Allocator>(
     agent: Agent,
     resolved: &ResolvedHttpClientOptions<A>,
