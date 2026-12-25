@@ -7,8 +7,8 @@
 /// The version of this crate, as `Cargo.toml` declares it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Re-exported `http` crate types (`HeaderMap`, `HeaderName`, `HeaderValue`, `Method`, `StatusCode`,
-/// `Uri`, `Version`).
+/// Re-exported `http` crate types (`HeaderMap`, `HeaderName`, `HeaderValue`, `Method`, `Response`,
+/// `StatusCode`, `Uri`, `Version`).
 pub use ::http as http_types;
 /// Re-exported compact UTF-8 string type shared across the TideSift `*curl` family.
 pub use packvec::Utf8Bytes;
@@ -25,8 +25,8 @@ pub use http::ReqwestTransport;
 #[cfg_attr(docsrs, doc(cfg(feature = "ureq")))]
 pub use http::UreqTransport;
 pub use http::{
-  AsyncHttpTransport, BoxHttpFuture, HttpClientOptions, HttpOptionsError, RawHttpRequest,
-  RawHttpResponse, ResolvedHttpClientOptions, SyncHttpTransport, TimeoutField,
+  AsyncHttpTransport, BoxHttpFuture, FailedResponse, HttpClientOptions, HttpOptionsError,
+  RawHttpRequest, RawHttpResponse, ResolvedHttpClientOptions, SyncHttpTransport, TimeoutField,
   apply_default_headers, to_http_method,
 };
 #[cfg(any(feature = "tungstenite", feature = "tokio-tungstenite"))]

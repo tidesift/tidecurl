@@ -1,7 +1,8 @@
-use core::{net::SocketAddr, time::Duration};
+use core::{error::Error, fmt, net::SocketAddr, time::Duration};
 
 use ::http::{
-  HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header::RETRY_AFTER,
+  HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Version,
+  header::{RETRY_AFTER, SET_COOKIE},
 };
 use tidecurl_utils::{EncodedBody, HttpMethod, parse_retry_after_secs};
 
@@ -176,16 +177,56 @@ impl RawHttpRequest {
   }
 }
 
+struct RedactedHeaderValue;
+
+impl fmt::Debug for RedactedHeaderValue {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("<redacted>")
+  }
+}
+
+struct RedactedHeaders<'a>(&'a HeaderMap);
+
+impl fmt::Debug for RedactedHeaders<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut map = f.debug_map();
+    for (name, value) in self.0 {
+      if name.as_str().eq_ignore_ascii_case(SET_COOKIE.as_str()) || value.is_sensitive() {
+        map.entry(name, &RedactedHeaderValue);
+      } else {
+        map.entry(name, value);
+      }
+    }
+    map.finish()
+  }
+}
+
 /// Raw HTTP response returned by a [`SyncHttpTransport`](super::SyncHttpTransport) or
 /// [`AsyncHttpTransport`](super::AsyncHttpTransport), including non-2xx responses so venue protocol
 /// decoders can parse structured exchange errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` output prints the response body length (`body_len`) instead of raw body bytes and
+/// redacts `set-cookie` header values (as well as any header marked sensitive) so secrets are not
+/// leaked to logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RawHttpResponse {
   status: StatusCode,
   version: Version,
   headers: HeaderMap,
   body: Vec<u8>,
   remote_addr: Option<SocketAddr>,
+}
+
+impl fmt::Debug for RawHttpResponse {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("RawHttpResponse")
+      .field("status", &self.status)
+      .field("version", &self.version)
+      .field("headers", &RedactedHeaders(&self.headers))
+      .field("body_len", &self.body.len())
+      .field("remote_addr", &self.remote_addr)
+      .finish()
+  }
 }
 
 impl RawHttpResponse {
@@ -275,5 +316,88 @@ impl RawHttpResponse {
   #[inline]
   pub fn retry_after_secs(&self) -> Option<u64> {
     self.retry_after().map(|delay| delay.as_secs())
+  }
+
+  /// Decodes this response without losing it.
+  ///
+  /// On success, returns an [`http::Response`](::http::Response) carrying the decoded value along
+  /// with this response's status, version, and headers.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FailedResponse`] containing both the error produced by `decode` and the full
+  /// [`RawHttpResponse`].
+  pub fn decode_with<T, E>(
+    self,
+    decode: impl FnOnce(&Self) -> Result<T, E>,
+  ) -> Result<Response<T>, FailedResponse<E>> {
+    match decode(&self) {
+      Ok(value) => {
+        let mut response = Response::new(value);
+        *response.status_mut() = self.status;
+        *response.version_mut() = self.version;
+        *response.headers_mut() = self.headers;
+        Ok(response)
+      }
+      Err(error) => Err(FailedResponse {
+        error,
+        response: Box::new(self),
+      }),
+    }
+  }
+}
+
+/// A response that did not hold the expected value.
+///
+/// Wraps the decode error alongside the boxed [`RawHttpResponse`] so the caller keeps the HTTP
+/// status, version, headers, and raw body while growing the error type by only one pointer.
+///
+/// `Display` formats as `{error} (HTTP {status})` using the numeric HTTP status code, and `Debug`
+/// redacts response body bytes and `set-cookie` header values via [`RawHttpResponse`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct FailedResponse<E> {
+  error: E,
+  response: Box<RawHttpResponse>,
+}
+
+impl<E> FailedResponse<E> {
+  /// Returns the decode error.
+  #[inline]
+  pub const fn error(&self) -> &E {
+    &self.error
+  }
+
+  /// Returns the raw HTTP response that failed to decode.
+  #[inline]
+  pub fn response(&self) -> &RawHttpResponse {
+    &self.response
+  }
+
+  /// Consumes this failure and returns `(error, response)`.
+  #[inline]
+  pub fn into_parts(self) -> (E, RawHttpResponse) {
+    (self.error, *self.response)
+  }
+}
+
+impl<E: fmt::Debug> fmt::Debug for FailedResponse<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("FailedResponse")
+      .field("error", &self.error)
+      .field("response", self.response())
+      .finish()
+  }
+}
+
+impl<E: fmt::Display> fmt::Display for FailedResponse<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{} (HTTP {})", self.error, self.response.status_code())
+  }
+}
+
+impl<E: Error + 'static> Error for FailedResponse<E> {
+  #[inline]
+  fn source(&self) -> Option<&(dyn Error + 'static)> {
+    Some(&self.error)
   }
 }
