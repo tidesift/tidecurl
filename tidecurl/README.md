@@ -17,13 +17,14 @@
 
 ## Overview
 
-`tidecurl` is the top-level umbrella facade for the TideSift `*curl` family. In `0.0.1`, it re-exports [`tidecurl-utils`] as `tidecurl::utils`. Future releases will re-export individual venue SDKs (`hypercurl`, `lightercurl`, `xtencurl`, `varcurl`, `phoenixcurl`, `astercurl`, `grvtcurl`, `nadocurl`, `ostiumcurl`, `pacificacurl`, `edgecurl`) behind per-venue feature flags.
+`tidecurl` is the top-level umbrella facade for the TideSift `*curl` family. In `0.0.2`, it re-exports [`tidecurl-utils`] as `tidecurl::utils` and optional [`tidecurl-transport`] as `tidecurl::transport`. Future releases will re-export individual venue SDKs (`hypercurl`, `lightercurl`, `xtencurl`, `varcurl`, `phoenixcurl`, `astercurl`, `grvtcurl`, `nadocurl`, `ostiumcurl`, `pacificacurl`, `edgecurl`) behind per-venue feature flags.
 
 ## License
 
 Dual-licensed under `MIT OR Apache-2.0`.
 
 [`tidecurl-utils`]: https://crates.io/crates/tidecurl-utils
+[`tidecurl-transport`]: https://crates.io/crates/tidecurl-transport
 [github-badge]: https://img.shields.io/badge/github-tidesift%2Ftidecurl-164E63?style=flat-square&logo=github&logoColor=67E8F9&labelColor=09121F
 [crates-badge]: https://img.shields.io/crates/v/tidecurl?style=flat-square&logo=rust&logoColor=67E8F9&label=crates.io&labelColor=09121F&color=0891B2
 [docs-badge]: https://img.shields.io/docsrs/tidecurl?style=flat-square&logo=docsdotrs&logoColor=67E8F9&label=docs.rs&labelColor=09121F&color=0E7490

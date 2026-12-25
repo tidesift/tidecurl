@@ -28,8 +28,8 @@ ureq = { version = "3" }
 vitrina = { version = "0.1", default-features = false, features = ["derive"] }
 webpki-roots = "1"
 
-tidecurl-utils = { version = "0.0.1", path = "tidecurl-utils", default-features = false }
-tidecurl-transport = { version = "0.0.1", path = "tidecurl-transport", default-features = false }
+tidecurl-utils = { version = "0.0.2", path = "tidecurl-utils", default-features = false }
+tidecurl-transport = { version = "0.0.2", path = "tidecurl-transport", default-features = false }
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
