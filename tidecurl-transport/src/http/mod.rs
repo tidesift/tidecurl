@@ -12,7 +12,7 @@ mod ureq_client;
 #[cfg(test)]
 mod tests;
 
-pub use message::{RawHttpRequest, RawHttpResponse, to_http_method};
+pub use message::{FailedResponse, RawHttpRequest, RawHttpResponse, to_http_method};
 pub use options::{
   HttpClientOptions, HttpOptionsError, ResolvedHttpClientOptions, TimeoutField,
   apply_default_headers,

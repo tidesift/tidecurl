@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Add `RawHttpResponse::decode_with` and `FailedResponse<E>` in `tidecurl-transport` so decoding preserves HTTP status, version, and headers (`http::Response<T>`) on success and retains the full boxed `RawHttpResponse` alongside the decode error on failure, while redacting response body bytes and `set-cookie` header values in `Debug` output for both `RawHttpResponse` and `FailedResponse`.
 - Add `tidecurl-transport` workspace crate with shared transport-agnostic HTTP (`HttpClientOptions`, `RawHttpRequest`, `RawHttpResponse`, `SyncHttpTransport`, `AsyncHttpTransport`) and WebSocket (`WsConnectOptions`, `ReconnectPolicy`, `WsFrame`, `SyncWsTransport`, `SyncWsConnector`, `AsyncWsTransport`, `AsyncWsConnector`) primitives plus feature-gated `ureq`, `reqwest`, `tungstenite`, and `tokio-tungstenite` (`rustls` + `aws-lc-rs` + `webpki-roots`) drivers.
 - Re-export `tidecurl-transport` from the `tidecurl` umbrella crate behind the `transport`, `ureq`, `reqwest`, `tungstenite`, and `tokio-tungstenite` features.
 

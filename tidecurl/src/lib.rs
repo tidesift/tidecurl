@@ -29,5 +29,7 @@ mod tests {
   #[test]
   fn reexports_transport() {
     assert!(!crate::transport::VERSION.is_empty());
+    let _: fn(&crate::transport::FailedResponse<()>) -> &() =
+      crate::transport::FailedResponse::error;
   }
 }

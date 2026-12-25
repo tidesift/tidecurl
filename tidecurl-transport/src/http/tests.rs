@@ -644,3 +644,231 @@ async fn reqwest_transport_constructors_accessors_and_edge_cases() {
   );
   assert!(raw.ends_with("k=v"));
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SampleDecodeError(&'static str);
+
+impl core::fmt::Display for SampleDecodeError {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.write_str(self.0)
+  }
+}
+
+impl core::error::Error for SampleDecodeError {}
+
+#[test]
+fn failed_response_adds_one_pointer_and_is_send_sync() {
+  use core::mem::size_of;
+
+  fn assert_send_sync<T: Send + Sync>() {}
+  fn assert_failed_send_sync<E: Send + Sync>() {
+    assert_send_sync::<FailedResponse<E>>();
+  }
+
+  assert_send_sync::<RawHttpResponse>();
+  assert_failed_send_sync::<String>();
+  assert_failed_send_sync::<SampleDecodeError>();
+
+  assert_eq!(
+    size_of::<FailedResponse<usize>>(),
+    size_of::<(usize, usize)>()
+  );
+  assert_eq!(
+    size_of::<FailedResponse<usize>>(),
+    size_of::<usize>() + size_of::<usize>()
+  );
+  assert_eq!(
+    size_of::<FailedResponse<String>>(),
+    size_of::<String>() + size_of::<usize>()
+  );
+  assert_eq!(
+    size_of::<FailedResponse<[usize; 4]>>(),
+    size_of::<[usize; 4]>() + size_of::<usize>()
+  );
+  assert!(size_of::<FailedResponse<usize>>() < size_of::<RawHttpResponse>());
+}
+
+#[test]
+fn decode_with_success_preserves_status_version_headers_and_body() {
+  let mut headers = HeaderMap::new();
+  headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_JSON));
+  headers.insert(
+    HeaderName::from_static("x-rate-limit-remaining"),
+    HeaderValue::from_static("42"),
+  );
+  headers.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("first"),
+  );
+  headers.append(
+    HeaderName::from_static("x-multi"),
+    HeaderValue::from_static("second"),
+  );
+
+  let raw = RawHttpResponse::new(
+    StatusCode::CREATED,
+    Version::HTTP_2,
+    headers,
+    br#"{"ok":true}"#.to_vec(),
+  );
+
+  let response = raw
+    .decode_with(|resp| {
+      assert_eq!(resp.status(), StatusCode::CREATED);
+      assert_eq!(resp.version(), Version::HTTP_2);
+      Ok::<_, SampleDecodeError>(resp.body().len())
+    })
+    .unwrap();
+
+  assert_eq!(response.status(), StatusCode::CREATED);
+  assert_eq!(response.version(), Version::HTTP_2);
+  assert_eq!(
+    response.headers().get(CONTENT_TYPE).unwrap(),
+    CONTENT_TYPE_JSON
+  );
+  assert_eq!(
+    response.headers().get("x-rate-limit-remaining").unwrap(),
+    "42"
+  );
+  let multi: Vec<&str> = response
+    .headers()
+    .get_all("x-multi")
+    .iter()
+    .map(|v| v.to_str().unwrap())
+    .collect();
+  assert_eq!(multi, vec!["first", "second"]);
+  assert_eq!(*response.body(), br#"{"ok":true}"#.len());
+  assert_eq!(response.into_body(), br#"{"ok":true}"#.len());
+}
+
+#[test]
+fn decode_with_failure_preserves_response_display_and_source() {
+  use core::{
+    error::Error as _,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+  };
+
+  let mut headers = HeaderMap::new();
+  headers.insert(RETRY_AFTER, HeaderValue::from_static("60"));
+  headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+  headers.insert(
+    HeaderName::from_static("x-firewall-action"),
+    HeaderValue::from_static("challenge"),
+  );
+  let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+  let body = b"<html>rate limited</html>".to_vec();
+
+  let raw = RawHttpResponse::new(
+    StatusCode::TOO_MANY_REQUESTS,
+    Version::HTTP_11,
+    headers,
+    body.clone(),
+  )
+  .with_remote_addr(Some(peer));
+
+  let failed = raw
+    .decode_with(|_| Err::<(), _>(SampleDecodeError("invalid JSON")))
+    .unwrap_err();
+
+  assert_eq!(failed.error(), &SampleDecodeError("invalid JSON"));
+  assert_eq!(failed.response().status(), StatusCode::TOO_MANY_REQUESTS);
+  assert_eq!(failed.response().status_code(), 429);
+  assert_eq!(failed.response().version(), Version::HTTP_11);
+  assert_eq!(
+    failed
+      .response()
+      .header_str(&HeaderName::from_static("x-firewall-action")),
+    Some("challenge")
+  );
+  assert_eq!(
+    failed.response().retry_after(),
+    Some(Duration::from_secs(60))
+  );
+  assert_eq!(failed.response().retry_after_secs(), Some(60));
+  assert_eq!(failed.response().body(), body.as_slice());
+  assert_eq!(failed.response().remote_addr(), Some(peer));
+  let cloned = failed.clone();
+  assert_eq!(cloned, failed);
+
+  assert_eq!(failed.to_string(), "invalid JSON (HTTP 429)");
+  let source = failed
+    .source()
+    .expect("FailedResponse::source must return the inner decode error");
+  assert_eq!(source.to_string(), "invalid JSON");
+  assert_eq!(
+    source.downcast_ref::<SampleDecodeError>(),
+    Some(&SampleDecodeError("invalid JSON"))
+  );
+
+  let (err, recovered) = failed.into_parts();
+  assert_eq!(err, SampleDecodeError("invalid JSON"));
+  assert_eq!(recovered.status(), StatusCode::TOO_MANY_REQUESTS);
+  assert_eq!(recovered.retry_after(), Some(Duration::from_secs(60)));
+  assert_eq!(recovered.body(), body.as_slice());
+  assert_eq!(recovered.remote_addr(), Some(peer));
+}
+
+#[test]
+fn raw_and_failed_response_debug_redact_body_and_set_cookie() {
+  let mut headers = HeaderMap::new();
+  headers.append(
+    HeaderName::from_bytes(b"Set-Cookie").unwrap(),
+    HeaderValue::from_static("session=secret-cookie-alpha; HttpOnly; Secure"),
+  );
+  headers.append(
+    HeaderName::from_bytes(b"SET-COOKIE").unwrap(),
+    HeaderValue::from_static("refresh=secret-cookie-beta; Path=/"),
+  );
+  headers.append(
+    HeaderName::from_static("set-cookie"),
+    HeaderValue::from_static("csrf=secret-cookie-gamma"),
+  );
+  let mut sensitive_header = HeaderValue::from_static("secret-header-token");
+  sensitive_header.set_sensitive(true);
+  headers.insert(HeaderName::from_static("x-session-token"), sensitive_header);
+  headers.insert(RETRY_AFTER, HeaderValue::from_static("15"));
+  headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_JSON));
+
+  let secret_body = br#"{"access_token":"top-secret-body-token-999"}"#.to_vec();
+  let raw_body_debug = format!("{secret_body:?}");
+  let expected_len = format!("body_len: {}", secret_body.len());
+
+  let resp = RawHttpResponse::new(
+    StatusCode::UNAUTHORIZED,
+    Version::HTTP_11,
+    headers,
+    secret_body,
+  );
+
+  let raw_dbg = format!("{resp:?}");
+  assert!(raw_dbg.contains("RawHttpResponse"));
+  assert!(raw_dbg.contains(&expected_len));
+  assert!(raw_dbg.contains(r#""set-cookie": <redacted>"#));
+  assert!(raw_dbg.contains(r#""x-session-token": <redacted>"#));
+  assert!(raw_dbg.contains(r#""retry-after": "15""#));
+  assert!(raw_dbg.contains(r#""content-type": "application/json""#));
+  assert!(!raw_dbg.contains("top-secret-body-token-999"));
+  assert!(!raw_dbg.contains(&raw_body_debug));
+  assert!(!raw_dbg.contains("secret-cookie-alpha"));
+  assert!(!raw_dbg.contains("secret-cookie-beta"));
+  assert!(!raw_dbg.contains("secret-cookie-gamma"));
+  assert!(!raw_dbg.contains("secret-header-token"));
+
+  let failed = resp
+    .decode_with(|_| Err::<(), _>(SampleDecodeError("unauthorized")))
+    .unwrap_err();
+
+  let failed_dbg = format!("{failed:?}");
+  assert!(failed_dbg.contains("FailedResponse"));
+  assert!(failed_dbg.contains("unauthorized"));
+  assert!(failed_dbg.contains(&expected_len));
+  assert!(failed_dbg.contains(r#""set-cookie": <redacted>"#));
+  assert!(failed_dbg.contains(r#""x-session-token": <redacted>"#));
+  assert!(failed_dbg.contains(r#""retry-after": "15""#));
+  assert!(!failed_dbg.contains("top-secret-body-token-999"));
+  assert!(!failed_dbg.contains(&raw_body_debug));
+  assert!(!failed_dbg.contains("secret-cookie-alpha"));
+  assert!(!failed_dbg.contains("secret-cookie-beta"));
+  assert!(!failed_dbg.contains("secret-cookie-gamma"));
+  assert!(!failed_dbg.contains("secret-header-token"));
+}
