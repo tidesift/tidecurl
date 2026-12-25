@@ -4,18 +4,19 @@ members = ["tidecurl-utils", "tidecurl-transport", "tidecurl"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tidesift/tidecurl"
 
 [workspace.dependencies]
+allocation-counter = "0.8"
 base64-simd = { version = "0.8", default-features = false }
 const-hex = { version = "1.20", default-features = false, features = ["core-error"] }
 fluent-uri = { version = "0.4", default-features = false, features = ["impl-error"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http = "1.5"
 jiff = { version = "1", default-features = false }
-packvec = { version = "0.1.1", default-features = false, features = ["vitrina"] }
+packvec = { version = "0.2", default-features = false, features = ["vitrina"] }
 reqwest = { version = "0.13" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", default-features = false, features = ["derive"] }

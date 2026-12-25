@@ -3,6 +3,11 @@
 Shared HTTP and WebSocket Layer 2 transport abstractions and concrete drivers (`ureq`, `reqwest`,
 `tungstenite`, `tokio-tungstenite`) for the TideSift `*curl` perpetual DEX client family.
 
+Core message and option types (`RawHttpRequest<A>`, `RawHttpResponse<A>`, `FailedResponse<E, A>`,
+`HttpClientOptions<A>`, `ResolvedHttpClientOptions<A>`, `WsConnectOptions<A>`,
+`ResolvedWsConnectOptions<A>`, `WsFrame<A>`) parameterize over `core::alloc::Allocator` (defaulting
+to `Global`) and require Rust **1.100+**.
+
 ## Features
 
 All transport backends are optional and disabled by default (`default = []`), keeping core traits,

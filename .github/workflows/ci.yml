@@ -187,7 +187,7 @@ jobs:
         run: |
           version=$( { grep -m1 '^rust-version' Cargo.toml || true; } | sed -E 's/^rust-version *= *"([^"]+)".*/\1/')
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            echo "::error::could not read a rust-version such as \"1.95\" from Cargo.toml (got '$version')"
+            echo "::error::could not read a rust-version such as \"1.100\" from Cargo.toml (got '$version')"
             exit 1
           fi
           echo "Declared MSRV: $version"

@@ -19,21 +19,22 @@
 
 `tidecurl-utils` provides pure, transport-blind, zero-crypto building blocks shared across the TideSift `*curl` SDKs:
 
-- `http` — `HttpMethod`, `EncodedBody`, `HttpStatusError`, wire-order `QueryBuilder`, RFC 3986 uppercase percent-encoding, and the pluggable `JsonCodec` / `SerdeJson` seam.
-- `uri` *(feature `uri`)* — strict RFC 3986 HTTP(S)/WS(S) endpoint parsing and percent-encoding with redacted `Debug` output.
-- `rate_limit` — deterministic, clock-free sliding-window weight budget (`SlidingWindowBudget`).
+- `http` — `HttpMethod`, `EncodedBody<A>`, `HttpStatusError<A>`, wire-order `QueryBuilder<A>`, RFC 3986 uppercase percent-encoding, and the pluggable `JsonCodec` / `SerdeJson` seam.
+- `uri` *(feature `uri`)* — strict RFC 3986 HTTP(S)/WS(S) endpoint parsing (`ValidatedEndpoint<A>`) and percent-encoding with redacted `Debug` output.
+- `rate_limit` — deterministic, clock-free sliding-window weight budget (`SlidingWindowBudget<A>`).
 - `clock` — deterministic signed server clock-offset tracking (`ClockOffsetTracker`).
-- `ws` — transport-blind `HeartbeatTracker`, `SequenceTracker`, and `SubscriptionSet<T>`.
-- `book` — deterministic `BTreeMap`-backed `L2Book<P, S>`.
+- `ws` — transport-blind `HeartbeatTracker`, `SequenceTracker`, and `SubscriptionSet<T, A>`.
+- `book` — deterministic `BTreeMap`-backed `L2Book<P, S>` with allocator-aware depth queries.
 - `serde_ext` *(feature `serde`)* — `StackStr`, `strict-serde`-aware integer string codecs, order-preserving `BufferedValue`, and optional `jiff` timestamp codecs *(feature `jiff`)*.
-- `hex` *(feature `hex`)* — SIMD-accelerated hex encoding and decoding (`const-hex`).
-- `base64` *(feature `base64`)* — SIMD-accelerated Base64 encoding and decoding (`base64-simd`).
+- `hex` *(feature `hex`)* — SIMD-accelerated hex encoding and decoding (`const-hex`), including `*_in` allocator-aware helpers.
+- `base64` *(feature `base64`)* — SIMD-accelerated Base64 encoding and decoding (`base64-simd`), including `*_in` allocator-aware helpers.
 
 ## Feature Tiers
 
 - `default = ["std"]`
 - `alloc` and `std` are independent tiers; compiling with `--no-default-features` yields bare `no_std` without allocation.
 - Optional features (`serde`, `strict-serde`, `jiff`, `uri`, `hex`, `base64`) never implicitly enable `alloc` or `std`.
+- Requires Rust **1.100+** for `core::alloc::Allocator` and `packvec` 0.2.
 
 ## License
 

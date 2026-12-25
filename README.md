@@ -29,11 +29,12 @@ Pure `no_std` protocol primitives shared across every venue SDK, plus a feature-
 
 ### What Lives in `tidecurl-utils`
 
-- **HTTP primitives (`http`):** `HttpMethod`, `EncodedBody`, `HttpStatusError`, wire-order-preserving `QueryBuilder`, RFC 3986 uppercase percent-encoding, and the pluggable `JsonCodec` / `SerdeJson` seam.
-- **Strict RFC 3986 URI seam (`uri`):** validated HTTP(S)/WS(S) endpoint parsing with redacted `Debug` (interim bridge over `fluent-uri` until `slatetrade/fulmar` lands native RFC 3986 support).
-- **Rate limiting & clocks (`rate_limit`, `clock`):** clock-free sliding-window weight budget (`SlidingWindowBudget`) and signed clock-skew tracker (`ClockOffsetTracker`).
-- **WebSocket & book state (`ws`, `book`):** `HeartbeatTracker`, `SequenceTracker`, `SubscriptionSet<T>`, and deterministic `BTreeMap`-backed `L2Book<P, S>`.
+- **HTTP primitives (`http`):** `HttpMethod`, `EncodedBody<A>`, `HttpStatusError<A>`, wire-order-preserving `QueryBuilder<A>`, RFC 3986 uppercase percent-encoding, and the pluggable `JsonCodec` / `SerdeJson` seam.
+- **Strict RFC 3986 URI seam (`uri`):** validated HTTP(S)/WS(S) endpoint parsing (`ValidatedEndpoint<A>`) with redacted `Debug` (interim bridge over `fluent-uri` until `slatetrade/fulmar` lands native RFC 3986 support).
+- **Rate limiting & clocks (`rate_limit`, `clock`):** clock-free sliding-window weight budget (`SlidingWindowBudget<A>`) and signed clock-skew tracker (`ClockOffsetTracker`).
+- **WebSocket & book state (`ws`, `book`):** `HeartbeatTracker`, `SequenceTracker`, `SubscriptionSet<T, A>`, and deterministic `BTreeMap`-backed `L2Book<P, S>`.
 - **Zero-alloc serde & codecs (`serde_ext`, `hex`, `base64`):** `StackStr`, `strict-serde`-aware integer string codecs, order-preserving `BufferedValue`, `jiff` timestamp codecs, SIMD-accelerated hex (`const-hex`), and SIMD-accelerated Base64 (`base64-simd`).
+- **Custom allocators (`core::alloc::Allocator`):** allocating protocol and transport types parameterize over `A: Allocator = Global` with `*_in` / `with_capacity_in` constructors while preserving default-`Global` ergonomics.
 
 ## Status
 
@@ -41,7 +42,7 @@ Pure `no_std` protocol primitives shared across every venue SDK, plus a feature-
 
 ## MSRV
 
-MSRV: **1.95** (Edition 2024). The MSRV may be raised in a minor release.
+MSRV: **1.100** (Edition 2024, for `core::alloc::Allocator`). The MSRV may be raised in a minor release.
 
 ## License
 
