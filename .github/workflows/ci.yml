@@ -352,6 +352,7 @@ jobs:
       - name: cargo publish --dry-run --workspace
         run: |
           rm -rf "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-* target/package
+          rm -rf target/*/.fingerprint/tidecurl* target/*/deps/*tidecurl* target/*/build/tidecurl*
           cargo publish --dry-run --workspace
 
   changelog:
