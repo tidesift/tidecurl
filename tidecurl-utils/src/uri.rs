@@ -9,7 +9,12 @@
 
 use core::fmt;
 #[cfg(any(feature = "std", feature = "alloc"))]
-use std::{borrow::Cow, string::String};
+use core::{
+  alloc::Allocator,
+  hash::{Hash, Hasher},
+};
+#[cfg(any(feature = "std", feature = "alloc"))]
+use std::{alloc::Global, borrow::Cow, string::String};
 
 use fluent_uri::Uri;
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -21,7 +26,7 @@ use thiserror::Error;
 use vitrina::View;
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-use crate::{Utf8Bytes, utf8_from_string};
+use crate::{Utf8Bytes, Utf8BytesMut};
 
 /// Supported HTTP and WebSocket URI schemes.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, View)]
@@ -336,13 +341,41 @@ impl<'a> EndpointRef<'a> {
 /// Redacts host, path, and query contents in [`core::fmt::Debug`] to prevent accidental secret leaks.
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct ValidatedEndpoint {
-  url: Utf8Bytes,
+pub struct ValidatedEndpoint<A: Allocator = Global> {
+  url: Utf8Bytes<A>,
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-impl fmt::Debug for ValidatedEndpoint {
+impl<A: Allocator> Clone for ValidatedEndpoint<A> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      url: self.url.clone(),
+    }
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> PartialEq for ValidatedEndpoint<A> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.url == other.url
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Eq for ValidatedEndpoint<A> {}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> Hash for ValidatedEndpoint<A> {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.url.hash(state);
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> fmt::Debug for ValidatedEndpoint<A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match EndpointRef::parse(self.url.as_str()) {
       Ok(ep) => f
@@ -360,7 +393,7 @@ impl fmt::Debug for ValidatedEndpoint {
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-impl fmt::Display for ValidatedEndpoint {
+impl<A: Allocator> fmt::Display for ValidatedEndpoint<A> {
   #[inline]
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(self.url.as_str())
@@ -370,27 +403,65 @@ impl fmt::Display for ValidatedEndpoint {
 #[cfg(any(feature = "std", feature = "alloc"))]
 impl ValidatedEndpoint {
   /// Trims surrounding ASCII whitespace and validates any `http`/`https`/`ws`/`wss` endpoint URL.
+  #[inline]
   pub fn parse(raw: &str) -> Result<Self, EndpointUrlError> {
-    let trimmed = raw.trim();
-    EndpointRef::parse(trimmed)?;
-    Ok(Self {
-      url: Utf8Bytes::copy_from_str(trimmed),
-    })
+    Self::parse_in(raw, Global)
   }
 
   /// Trims surrounding ASCII whitespace and validates an `http://` or `https://` endpoint URL.
+  #[inline]
   pub fn parse_http(raw: &str) -> Result<Self, EndpointUrlError> {
-    let trimmed = raw.trim();
-    EndpointRef::parse_http(trimmed)?;
-    Ok(Self {
-      url: Utf8Bytes::copy_from_str(trimmed),
-    })
+    Self::parse_http_in(raw, Global)
   }
 
   /// Trims surrounding ASCII whitespace, validates an `http://` or `https://` base URL (rejecting
   /// query strings and fragments), and strips any trailing `/` slashes so path joining is
   /// deterministic.
+  #[inline]
   pub fn parse_http_base(raw: &str) -> Result<Self, EndpointUrlError> {
+    Self::parse_http_base_in(raw, Global)
+  }
+
+  /// Trims surrounding ASCII whitespace and validates a `ws://` or `wss://` endpoint URL.
+  #[inline]
+  pub fn parse_ws(raw: &str) -> Result<Self, EndpointUrlError> {
+    Self::parse_ws_in(raw, Global)
+  }
+
+  /// Joins this base endpoint URL with a relative `path_and_query`, avoiding accidental double
+  /// slashes when the base URL ends with `/`.
+  #[inline]
+  pub fn join_path_and_query(&self, path_and_query: &str) -> Utf8Bytes {
+    self.join_path_and_query_in(path_and_query, Global)
+  }
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+impl<A: Allocator> ValidatedEndpoint<A> {
+  /// Trims surrounding ASCII whitespace, validates any `http`/`https`/`ws`/`wss` endpoint URL,
+  /// and stores it in `alloc`.
+  pub fn parse_in(raw: &str, alloc: A) -> Result<Self, EndpointUrlError> {
+    let trimmed = raw.trim();
+    EndpointRef::parse(trimmed)?;
+    Ok(Self {
+      url: Utf8Bytes::copy_from_str_in(trimmed, alloc),
+    })
+  }
+
+  /// Trims surrounding ASCII whitespace, validates an `http://` or `https://` endpoint URL, and
+  /// stores it in `alloc`.
+  pub fn parse_http_in(raw: &str, alloc: A) -> Result<Self, EndpointUrlError> {
+    let trimmed = raw.trim();
+    EndpointRef::parse_http(trimmed)?;
+    Ok(Self {
+      url: Utf8Bytes::copy_from_str_in(trimmed, alloc),
+    })
+  }
+
+  /// Trims surrounding ASCII whitespace, validates an `http://` or `https://` base URL (rejecting
+  /// query strings and fragments), strips trailing `/` slashes, and stores the normalized URL in
+  /// `alloc`.
+  pub fn parse_http_base_in(raw: &str, alloc: A) -> Result<Self, EndpointUrlError> {
     let trimmed = raw.trim();
     EndpointRef::parse_http_base(trimmed)?;
     let normalized = trimmed.trim_end_matches('/');
@@ -398,16 +469,17 @@ impl ValidatedEndpoint {
     // while `https://host///` normalizes cleanly to `https://host`).
     EndpointRef::parse_http_base(normalized)?;
     Ok(Self {
-      url: Utf8Bytes::copy_from_str(normalized),
+      url: Utf8Bytes::copy_from_str_in(normalized, alloc),
     })
   }
 
-  /// Trims surrounding ASCII whitespace and validates a `ws://` or `wss://` endpoint URL.
-  pub fn parse_ws(raw: &str) -> Result<Self, EndpointUrlError> {
+  /// Trims surrounding ASCII whitespace, validates a `ws://` or `wss://` endpoint URL, and stores
+  /// it in `alloc`.
+  pub fn parse_ws_in(raw: &str, alloc: A) -> Result<Self, EndpointUrlError> {
     let trimmed = raw.trim();
     EndpointRef::parse_ws(trimmed)?;
     Ok(Self {
-      url: Utf8Bytes::copy_from_str(trimmed),
+      url: Utf8Bytes::copy_from_str_in(trimmed, alloc),
     })
   }
 
@@ -425,8 +497,15 @@ impl ValidatedEndpoint {
 
   /// Consumes `self` and returns the underlying [`Utf8Bytes`].
   #[inline]
-  pub fn into_utf8_bytes(self) -> Utf8Bytes {
+  pub fn into_utf8_bytes(self) -> Utf8Bytes<A> {
     self.url
+  }
+
+  /// Returns a shared reference to the heap allocator backing the URL, or `None` when stored
+  /// inline, static, or empty.
+  #[inline]
+  pub fn allocator(&self) -> Option<&A> {
+    self.url.allocator()
   }
 
   /// Formats the RFC 9112 §3.2.1 origin-form `request-target` (`path [ "?" query ]`, defaulting an
@@ -443,25 +522,45 @@ impl ValidatedEndpoint {
     out
   }
 
-  /// Joins this base endpoint URL with a relative `path_and_query`, avoiding accidental double
-  /// slashes when the base URL ends with `/`.
-  pub fn join_path_and_query(&self, path_and_query: &str) -> Utf8Bytes {
+  /// Formats the RFC 9112 §3.2.1 origin-form `request-target` into [`Utf8Bytes`] backed by
+  /// `alloc`.
+  pub fn origin_form_in<B: Allocator>(&self, alloc: B) -> Utf8Bytes<B> {
+    let ep = self.as_endpoint_ref();
+    let mut out = Utf8BytesMut::with_capacity_in(
+      ep.path()
+        .len()
+        .max(1)
+        .saturating_add(ep.query().map_or(0, |q| q.len().saturating_add(1))),
+      alloc,
+    );
+    let _ = ep.write_origin_form(&mut out);
+    out.freeze()
+  }
+
+  /// Joins this base endpoint URL with a relative `path_and_query`, storing the joined URL in
+  /// `alloc` without touching `Global`.
+  pub fn join_path_and_query_in<B: Allocator>(
+    &self,
+    path_and_query: &str,
+    alloc: B,
+  ) -> Utf8Bytes<B> {
     let base = self.url.as_str().trim_end_matches('/');
     if path_and_query.is_empty() {
-      return Utf8Bytes::copy_from_str(base);
+      return Utf8Bytes::copy_from_str_in(base, alloc);
     }
-    let mut out = String::with_capacity(
+    let mut out = Utf8BytesMut::with_capacity_in(
       base
         .len()
         .saturating_add(path_and_query.len())
         .saturating_add(1),
+      alloc,
     );
     out.push_str(base);
     if !path_and_query.starts_with('/') && !path_and_query.starts_with('?') {
       out.push('/');
     }
     out.push_str(path_and_query);
-    utf8_from_string(out)
+    out.freeze()
   }
 }
 

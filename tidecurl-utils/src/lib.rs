@@ -15,8 +15,15 @@ extern crate std;
 /// The version of this crate, as `Cargo.toml` declares it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Compact UTF-8 string storage shared across the TideSift `*curl` family.
-pub use packvec::Utf8Bytes;
+/// Re-exported standard allocator trait and error type from `core::alloc`.
+pub use core::alloc::{AllocError, Allocator};
+/// Re-exported default global allocator from `alloc` / `std`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use std::alloc::Global;
+
+/// Compact byte and UTF-8 string handles shared across the TideSift `*curl` family.
+pub use packvec::{Bytes, BytesMut, Utf8Bytes, Utf8BytesMut};
 
 /// Converts an owned `String` into [`Utf8Bytes`], falling back to copying on targets without
 /// pointer-width atomics.

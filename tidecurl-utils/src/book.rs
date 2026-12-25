@@ -1,11 +1,18 @@
 //! Generic deterministic L2 order book state backed by `BTreeMap`.
 
-use std::{collections::BTreeMap, vec::Vec};
+use core::alloc::Allocator;
+use std::{alloc::Global, collections::BTreeMap, vec::Vec};
 
 /// Deterministic in-memory L2 order book indexed by ordered price `P` and size `S`.
 ///
 /// Uses `BTreeMap<P, S>` so bid/ask iteration order is deterministic across `no_std + alloc`,
 /// `std`, and `wasm32` targets without depending on `HashMap`.
+///
+/// Because `alloc::collections::BTreeMap<K, V, A>` remains unstable (`allocator_ext`) on Rust
+/// 1.100, internal book storage uses the global allocator while depth-snapshot queries provide
+/// [`top_bids_in`](Self::top_bids_in), [`top_asks_in`](Self::top_asks_in),
+/// [`top_bids_into`](Self::top_bids_into), and [`top_asks_into`](Self::top_asks_into) for
+/// caller-controlled output allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L2Book<P, S> {
   bids: BTreeMap<P, S>,
@@ -167,23 +174,56 @@ impl<P: Ord, S> L2Book<P, S> {
 
 impl<P: Copy, S: Copy> L2Book<P, S> {
   /// Returns up to `depth` bid levels ordered best (highest price) first.
+  #[inline]
   pub fn top_bids(&self, depth: usize) -> Vec<(P, S)> {
-    self
-      .bids
-      .iter()
-      .rev()
-      .take(depth)
-      .map(|(&price, &size)| (price, size))
-      .collect()
+    self.top_bids_in(depth, Global)
   }
 
   /// Returns up to `depth` ask levels ordered best (lowest price) first.
+  #[inline]
   pub fn top_asks(&self, depth: usize) -> Vec<(P, S)> {
-    self
-      .asks
-      .iter()
-      .take(depth)
-      .map(|(&price, &size)| (price, size))
-      .collect()
+    self.top_asks_in(depth, Global)
+  }
+
+  /// Returns up to `depth` bid levels ordered best (highest price) first, pre-allocated in
+  /// `alloc`.
+  pub fn top_bids_in<A: Allocator>(&self, depth: usize, alloc: A) -> Vec<(P, S), A> {
+    let mut out = Vec::with_capacity_in(depth.min(self.bids.len()), alloc);
+    self.top_bids_into(depth, &mut out);
+    out
+  }
+
+  /// Returns up to `depth` ask levels ordered best (lowest price) first, pre-allocated in `alloc`.
+  pub fn top_asks_in<A: Allocator>(&self, depth: usize, alloc: A) -> Vec<(P, S), A> {
+    let mut out = Vec::with_capacity_in(depth.min(self.asks.len()), alloc);
+    self.top_asks_into(depth, &mut out);
+    out
+  }
+
+  /// Writes up to `depth` bid levels (best price first) into `out`, clearing any previous
+  /// contents while reusing `out`'s existing capacity and allocator.
+  pub fn top_bids_into<A: Allocator>(&self, depth: usize, out: &mut Vec<(P, S), A>) {
+    out.clear();
+    out.extend(
+      self
+        .bids
+        .iter()
+        .rev()
+        .take(depth)
+        .map(|(&price, &size)| (price, size)),
+    );
+  }
+
+  /// Writes up to `depth` ask levels (best price first) into `out`, clearing any previous
+  /// contents while reusing `out`'s existing capacity and allocator.
+  pub fn top_asks_into<A: Allocator>(&self, depth: usize, out: &mut Vec<(P, S), A>) {
+    out.clear();
+    out.extend(
+      self
+        .asks
+        .iter()
+        .take(depth)
+        .map(|(&price, &size)| (price, size)),
+    );
   }
 }
