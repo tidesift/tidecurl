@@ -8,6 +8,8 @@ use packvec::Utf8Bytes;
 use tidecurl_utils::{EndpointUrlError, ValidatedEndpoint};
 use vitrina::View;
 
+use crate::DEFAULT_USER_AGENT;
+
 /// Default TCP/TLS + WebSocket handshake timeout (`10` seconds).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -224,13 +226,15 @@ impl fmt::Debug for WsConnectOptions {
 
 impl WsConnectOptions {
   /// Creates WebSocket connection options targeting a raw `ws://` or `wss://` URL string,
-  /// validated when [`resolve`](Self::resolve) is called.
+  /// starting with [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) and validated when
+  /// [`resolve`](Self::resolve) is called.
   #[inline]
   pub fn new(url: impl AsRef<str>) -> Self {
     Self::from_utf8(Utf8Bytes::copy_from_str(url.as_ref()))
   }
 
-  /// Creates WebSocket connection options from an already validated [`ValidatedEndpoint`].
+  /// Creates WebSocket connection options from an already validated [`ValidatedEndpoint`],
+  /// starting with [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT).
   #[inline]
   pub fn from_endpoint(endpoint: ValidatedEndpoint) -> Self {
     Self::from_utf8(endpoint.into_utf8_bytes())
@@ -243,7 +247,7 @@ impl WsConnectOptions {
       default_headers: HeaderMap::new(),
       connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
       read_timeout: None,
-      user_agent: None,
+      user_agent: Some(Utf8Bytes::from_static(DEFAULT_USER_AGENT)),
       reconnect: ReconnectPolicy::disabled(),
       event_buffer: DEFAULT_EVENT_BUFFER,
     }
@@ -369,13 +373,14 @@ impl WsConnectOptions {
     self
   }
 
-  /// Returns the configured custom `User-Agent` string, if any.
+  /// Returns the configured `User-Agent` string, if any (defaults to
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT)).
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()
   }
 
-  /// Sets a custom `User-Agent` header on the WebSocket upgrade handshake.
+  /// Sets the `User-Agent` header on the WebSocket upgrade handshake.
   #[must_use]
   #[inline]
   pub fn with_user_agent(mut self, user_agent: impl AsRef<str>) -> Self {
@@ -383,7 +388,8 @@ impl WsConnectOptions {
     self
   }
 
-  /// Clears any configured custom `User-Agent`.
+  /// Suppresses the `User-Agent` option so no `User-Agent` header is sent on the upgrade handshake
+  /// unless supplied via default headers.
   #[must_use]
   #[inline]
   pub fn without_user_agent(mut self) -> Self {
@@ -499,7 +505,7 @@ impl ResolvedWsConnectOptions {
     self.read_timeout
   }
 
-  /// Returns the validated, trimmed custom `User-Agent` string, if configured.
+  /// Returns the validated, trimmed `User-Agent` string, if configured.
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()

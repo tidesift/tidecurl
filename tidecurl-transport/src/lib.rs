@@ -7,6 +7,10 @@
 /// The version of this crate, as `Cargo.toml` declares it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Default `User-Agent` header value attached to outgoing HTTP and WebSocket requests
+/// (`tidecurl/<version>`).
+pub const DEFAULT_USER_AGENT: &str = concat!("tidecurl/", env!("CARGO_PKG_VERSION"));
+
 /// Re-exported `http` crate types (`HeaderMap`, `HeaderName`, `HeaderValue`, `Method`, `Response`,
 /// `StatusCode`, `Uri`, `Version`).
 pub use ::http as http_types;

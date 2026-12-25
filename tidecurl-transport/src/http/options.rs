@@ -7,6 +7,8 @@ use ::http::{
 use packvec::Utf8Bytes;
 use vitrina::View;
 
+use crate::DEFAULT_USER_AGENT;
+
 /// Identifies which timeout field in [`HttpClientOptions`] was invalid.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, View)]
 #[view(view = copy, as_str(attrs(inline)), display, is(attrs(inline)))]
@@ -59,9 +61,11 @@ pub enum HttpOptionsError {
 ///
 /// Header precedence on outgoing requests (highest to lowest):
 /// 1. Per-request headers on [`RawHttpRequest`](super::RawHttpRequest)
-/// 2. Default headers configured here (for example `Authorization` or `x-api-key`)
-/// 3. Implicit `Content-Type` derived from non-empty [`tidecurl_utils::EncodedBody`]
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// 2. Default headers configured here (for example `Authorization`, `x-api-key`, or an explicit
+///    `User-Agent`)
+/// 3. The `user_agent` option (defaults to [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT))
+/// 4. Implicit `Content-Type` derived from non-empty [`tidecurl_utils::EncodedBody`]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpClientOptions {
   default_headers: HeaderMap,
   timeout: Option<Duration>,
@@ -69,12 +73,24 @@ pub struct HttpClientOptions {
   user_agent: Option<Utf8Bytes>,
 }
 
+impl Default for HttpClientOptions {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 impl HttpClientOptions {
-  /// Creates deterministic default HTTP client options with no timeouts, headers, or custom
-  /// `User-Agent`.
+  /// Creates default HTTP client options with no timeouts or extra headers and
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) as the `User-Agent`.
   #[inline]
   pub fn new() -> Self {
-    Self::default()
+    Self {
+      default_headers: HeaderMap::new(),
+      timeout: None,
+      connect_timeout: None,
+      user_agent: Some(Utf8Bytes::from_static(DEFAULT_USER_AGENT)),
+    }
   }
 
   /// Returns the configured default HTTP headers.
@@ -133,13 +149,14 @@ impl HttpClientOptions {
     self
   }
 
-  /// Returns the configured custom `User-Agent` string, if any.
+  /// Returns the configured `User-Agent` string, if any (defaults to
+  /// [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT)).
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()
   }
 
-  /// Sets a custom `User-Agent` string attached to outgoing requests.
+  /// Sets the `User-Agent` string attached to outgoing requests.
   #[must_use]
   #[inline]
   pub fn with_user_agent(mut self, user_agent: impl AsRef<str>) -> Self {
@@ -147,7 +164,8 @@ impl HttpClientOptions {
     self
   }
 
-  /// Clears any configured custom `User-Agent`.
+  /// Suppresses the `User-Agent` option so no `User-Agent` header is sent unless supplied via
+  /// default or per-request headers.
   #[must_use]
   #[inline]
   pub fn without_user_agent(mut self) -> Self {
@@ -263,7 +281,7 @@ impl ResolvedHttpClientOptions {
     self.connect_timeout
   }
 
-  /// Returns the validated, trimmed custom `User-Agent` string, if configured.
+  /// Returns the validated, trimmed `User-Agent` string, if configured.
   #[inline]
   pub fn user_agent(&self) -> Option<&str> {
     self.user_agent.as_deref()
