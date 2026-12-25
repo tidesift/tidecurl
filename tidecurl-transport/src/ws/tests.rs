@@ -429,7 +429,13 @@ fn ws_tls_config_and_frame_conversions() {
   use tokio_tungstenite::tungstenite as ws_crate;
   #[cfg(feature = "tungstenite")]
   use tungstenite as ws_crate;
-  use ws_crate::{Bytes, Message, protocol::frame::Frame};
+  use ws_crate::{
+    Bytes, Message, Utf8Bytes,
+    protocol::{
+      CloseFrame,
+      frame::{Frame, coding::CloseCode},
+    },
+  };
 
   let cfg1 = shared_rustls_config();
   let cfg2 = shared_rustls_config();
@@ -439,29 +445,42 @@ fn ws_tls_config_and_frame_conversions() {
     super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Text(
       String::from("hi")
     ))),
-    Some(WsFrame::Text(String::from("hi")))
+    (Some(WsFrame::Text(String::from("hi"))), None)
   );
   assert_eq!(
     super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Binary(vec![
       1, 2
     ]))),
-    Some(WsFrame::Binary(vec![1, 2]))
+    (Some(WsFrame::Binary(vec![1, 2])), None)
   );
   assert_eq!(
     super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Ping(vec![3, 4]))),
-    Some(WsFrame::Ping(vec![3, 4]))
+    (Some(WsFrame::Ping(vec![3, 4])), None)
   );
   assert_eq!(
     super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Pong(vec![5, 6]))),
-    Some(WsFrame::Pong(vec![5, 6]))
+    (Some(WsFrame::Pong(vec![5, 6])), None)
   );
   assert_eq!(
     super::tls::tungstenite_to_frame(super::tls::frame_to_tungstenite(WsFrame::Close)),
-    Some(WsFrame::Close)
+    (
+      Some(WsFrame::Close),
+      Some(WsEnd::Frame(WsCloseFrame::new(1005, String::new())))
+    )
+  );
+  assert_eq!(
+    super::tls::tungstenite_to_frame(Message::Close(Some(CloseFrame {
+      code: CloseCode::Restart,
+      reason: Utf8Bytes::from_static("bye"),
+    }))),
+    (
+      Some(WsFrame::Close),
+      Some(WsEnd::Frame(WsCloseFrame::new(1012, String::from("bye"))))
+    )
   );
   assert_eq!(
     super::tls::tungstenite_to_frame(Message::Frame(Frame::ping(Bytes::from_static(b"raw")))),
-    None
+    (None, None)
   );
 
   let mut extra = HeaderMap::new();
@@ -915,4 +934,887 @@ async fn tokio_tungstenite_connector_user_agent_wire_behavior() {
   // 4. `without_user_agent()` sends no `User-Agent` header on the wire.
   let without = capture_user_agents(|url| WsConnectOptions::new(url).without_user_agent()).await;
   assert!(without.is_empty(), "got {without:?}");
+}
+
+#[test]
+fn ws_close_frame_end_and_trait_defaults() {
+  struct MinimalSync;
+  impl SyncWsTransport for MinimalSync {
+    type Error = ();
+
+    fn send_frame(&mut self, _frame: WsFrame) -> Result<(), Self::Error> {
+      Ok(())
+    }
+
+    fn read_frame(&mut self, _timeout: Option<Duration>) -> Result<Option<WsFrame>, Self::Error> {
+      Ok(None)
+    }
+
+    fn close(&mut self) -> Result<(), Self::Error> {
+      Ok(())
+    }
+  }
+
+  struct MinimalAsync;
+  impl AsyncWsTransport for MinimalAsync {
+    type Error = ();
+
+    fn send_frame(&mut self, _frame: WsFrame) -> BoxWsFuture<'_, Result<(), Self::Error>> {
+      Box::pin(async { Ok(()) })
+    }
+
+    fn read_frame(&mut self) -> BoxWsFuture<'_, Result<Option<WsFrame>, Self::Error>> {
+      Box::pin(async { Ok(None) })
+    }
+
+    fn close(&mut self) -> BoxWsFuture<'_, Result<(), Self::Error>> {
+      Box::pin(async { Ok(()) })
+    }
+  }
+
+  let sync_transport = MinimalSync;
+  assert!(sync_transport.handshake().is_none());
+  assert!(sync_transport.end().is_none());
+
+  let async_transport = MinimalAsync;
+  assert!(async_transport.handshake().is_none());
+  assert!(async_transport.end().is_none());
+
+  let frame = WsCloseFrame::new(1012, String::from("server shutting down"));
+  assert_eq!(frame.code(), 1012);
+  assert_eq!(frame.reason(), "server shutting down");
+
+  let end = WsEnd::Frame(frame.clone());
+  assert!(end.is_frame());
+  assert!(!end.is_eof());
+  assert_eq!(end.unwrap_frame_ref(), &frame);
+  assert_eq!(end.clone().try_unwrap_frame(), Ok(frame.clone()));
+  assert_eq!(end.unwrap_frame(), frame);
+
+  let eof = WsEnd::Eof;
+  assert!(eof.is_eof());
+  assert!(!eof.is_frame());
+  assert_eq!(eof.clone().try_unwrap_frame(), Err(WsEnd::Eof));
+}
+
+#[cfg(feature = "tungstenite")]
+mod tungstenite_ws {
+  use std::{
+    io::Write as _,
+    net::{SocketAddr, TcpListener},
+    thread,
+  };
+
+  use ::http::{HeaderName, HeaderValue, StatusCode, Version, header::SET_COOKIE};
+  use tungstenite::{
+    Message, Utf8Bytes,
+    error::ProtocolError,
+    handshake::server::{Request, Response},
+    protocol::{CloseFrame, frame::coding::CloseCode},
+  };
+
+  use super::*;
+
+  fn connect_to(addr: SocketAddr) -> TungsteniteTransport {
+    let opts = WsConnectOptions::new(format!("ws://{addr}/ws"))
+      .with_connect_timeout(Duration::from_secs(5))
+      .resolve()
+      .unwrap();
+    TungsteniteConnector::new().connect(&opts).unwrap()
+  }
+
+  #[test]
+  fn a_close_frame_has_its_code_and_reason() {
+    // 1012 with reason
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept(stream).unwrap();
+      ws.close(Some(CloseFrame {
+        code: CloseCode::Restart,
+        reason: Utf8Bytes::from_static("server shutting down"),
+      }))
+      .unwrap();
+      while ws.read().is_ok() {}
+    });
+
+    let mut transport = connect_to(addr);
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    let end = transport.end().expect("peer close frame must record end");
+    assert!(end.is_frame());
+    let frame = end.unwrap_frame_ref();
+    assert_eq!(frame.code(), 1012);
+    assert_eq!(frame.reason(), "server shutting down");
+    assert_eq!(
+      end,
+      &WsEnd::Frame(WsCloseFrame::new(
+        1012,
+        String::from("server shutting down")
+      ))
+    );
+    drop(transport);
+    server.join().unwrap();
+
+    // 1000 without a reason
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept(stream).unwrap();
+      ws.close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: Utf8Bytes::from_static(""),
+      }))
+      .unwrap();
+      while ws.read().is_ok() {}
+    });
+
+    let mut transport = connect_to(addr);
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    let end = transport.end().expect("peer close frame must record end");
+    let frame = end.unwrap_frame_ref();
+    assert_eq!(frame.code(), 1000);
+    assert_eq!(frame.reason(), "");
+    assert_eq!(end, &WsEnd::Frame(WsCloseFrame::new(1000, String::new())));
+    drop(transport);
+    server.join().unwrap();
+  }
+
+  #[test]
+  fn a_close_frame_without_a_code_is_1005() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept(stream).unwrap();
+      ws.close(None).unwrap();
+      while ws.read().is_ok() {}
+    });
+
+    let mut transport = connect_to(addr);
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    let end = transport.end().expect("empty close frame must record end");
+    let frame = end.unwrap_frame_ref();
+    assert_eq!(frame.code(), 1005);
+    assert_eq!(frame.reason(), "");
+    assert_eq!(end, &WsEnd::Frame(WsCloseFrame::new(1005, String::new())));
+    drop(transport);
+    server.join().unwrap();
+  }
+
+  #[test]
+  fn a_cut_stream_is_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept(stream).unwrap();
+      ws.send(Message::Text("before-cut".into())).unwrap();
+      drop(ws);
+    });
+
+    let mut transport = connect_to(addr);
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Text(String::from("before-cut")))
+    );
+    assert_eq!(transport.end(), None);
+
+    let err = transport
+      .read_frame(Some(Duration::from_secs(2)))
+      .unwrap_err();
+    assert!(
+      matches!(
+        err,
+        tungstenite::Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+      ),
+      "expected ResetWithoutClosingHandshake, got {err:?}"
+    );
+    assert_eq!(transport.end(), Some(&WsEnd::Eof));
+    assert!(transport.end().unwrap().is_eof());
+    drop(transport);
+    server.join().unwrap();
+
+    // Non-EOF protocol errors must leave `end` unset.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let ws = tungstenite::accept(stream).unwrap();
+      let mut raw = ws.into_inner();
+      raw.write_all(&[0x8B, 0x00]).unwrap();
+      raw.flush().unwrap();
+    });
+
+    let mut transport = connect_to(addr);
+    let err = transport
+      .read_frame(Some(Duration::from_secs(2)))
+      .unwrap_err();
+    assert!(
+      !matches!(
+        err,
+        tungstenite::Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+      ),
+      "expected non-EOF protocol error, got {err:?}"
+    );
+    assert_eq!(transport.end(), None);
+    drop(transport);
+    server.join().unwrap();
+  }
+
+  #[test]
+  fn the_frame_wins_over_the_end_of_the_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept(stream).unwrap();
+      ws.close(Some(CloseFrame {
+        code: CloseCode::Restart,
+        reason: Utf8Bytes::from_static("deploying"),
+      }))
+      .unwrap();
+      while ws.read().is_ok() {}
+    });
+
+    let expected = WsEnd::Frame(WsCloseFrame::new(1012, String::from("deploying")));
+    let mut transport = connect_to(addr);
+
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    assert_eq!(transport.end(), Some(&expected));
+
+    // Subsequent reads observe `ConnectionClosed` and `AlreadyClosed`, which must not overwrite
+    // the peer close frame with `Eof`.
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    assert_eq!(transport.end(), Some(&expected));
+
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    assert_eq!(transport.end(), Some(&expected));
+
+    drop(transport);
+    server.join().unwrap();
+  }
+
+  #[test]
+  fn while_it_lives_there_is_no_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept(stream).unwrap();
+      let first = ws.read().unwrap();
+      assert_eq!(first, Message::Text("hello".into()));
+      ws.send(Message::Text("world".into())).unwrap();
+
+      let close = ws.read().unwrap();
+      assert!(matches!(close, Message::Close(_)));
+      let _ = ws.read();
+    });
+
+    let mut transport = connect_to(addr);
+    assert_eq!(transport.end(), None);
+
+    transport
+      .send_frame(WsFrame::Text(String::from("hello")))
+      .unwrap();
+    assert_eq!(transport.end(), None);
+
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Text(String::from("world")))
+    );
+    assert_eq!(transport.end(), None);
+
+    assert_eq!(
+      transport
+        .read_frame(Some(Duration::from_millis(15)))
+        .unwrap(),
+      None
+    );
+    assert_eq!(transport.end(), None);
+
+    // Our own `close()` must not set `end`; only reading the peer's close reply does.
+    transport.close().unwrap();
+    assert_eq!(transport.end(), None);
+
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    assert_eq!(
+      transport.end(),
+      Some(&WsEnd::Frame(WsCloseFrame::new(1005, String::new())))
+    );
+
+    drop(transport);
+    server.join().unwrap();
+  }
+
+  #[test]
+  fn the_handshake_keeps_status_and_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept_hdr(stream, |_: &Request, mut resp: Response| {
+        resp.headers_mut().insert(
+          HeaderName::from_static("x-test"),
+          HeaderValue::from_static("1"),
+        );
+        Ok(resp)
+      })
+      .unwrap();
+      let _ = ws.read();
+    });
+
+    let transport = connect_to(addr);
+    let handshake = transport.handshake().expect("handshake must be stored");
+    assert_eq!(handshake.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(handshake.status().as_u16(), 101);
+    assert_eq!(handshake.version(), Version::HTTP_11);
+    assert_eq!(handshake.headers().get("x-test").unwrap(), "1");
+    assert!(handshake.headers().contains_key("sec-websocket-accept"));
+    drop(transport);
+    server.join().unwrap();
+  }
+
+  #[test]
+  fn debug_shows_no_header() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept_hdr(stream, |_: &Request, mut resp: Response| {
+        resp
+          .headers_mut()
+          .insert(SET_COOKIE, HeaderValue::from_static("secret=1"));
+        resp.headers_mut().insert(
+          HeaderName::from_static("x-custom-hdr"),
+          HeaderValue::from_static("hidden-val"),
+        );
+        Ok(resp)
+      })
+      .unwrap();
+      let _ = ws.read();
+    });
+
+    let transport = connect_to(addr);
+    let handshake = transport.handshake().expect("handshake must be stored");
+    assert_eq!(handshake.headers().get(SET_COOKIE).unwrap(), "secret=1");
+    let header_count = handshake.headers().len();
+
+    let dbg = format!("{transport:?}");
+    assert!(!dbg.contains("secret"), "Debug leaked cookie value: {dbg}");
+    assert!(
+      !dbg.to_ascii_lowercase().contains("set-cookie"),
+      "Debug leaked set-cookie header name: {dbg}"
+    );
+    assert!(
+      !dbg.contains("hidden-val"),
+      "Debug leaked non-cookie header value: {dbg}"
+    );
+    assert!(
+      !dbg.to_ascii_lowercase().contains("x-custom-hdr"),
+      "Debug leaked non-cookie header name: {dbg}"
+    );
+    assert!(
+      dbg.contains("101"),
+      "Debug should print handshake status: {dbg}"
+    );
+    assert!(
+      dbg.contains(&format!("handshake_headers_len: {header_count}")),
+      "Debug should print handshake header count: {dbg}"
+    );
+
+    drop(transport);
+    server.join().unwrap();
+  }
+
+  #[test]
+  fn read_frame_is_as_before() {
+    // 1. Peer close frame: returns `Ok(Some(WsFrame::Close))` on close and after stream end.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept(stream).unwrap();
+      ws.close(Some(CloseFrame {
+        code: CloseCode::Restart,
+        reason: Utf8Bytes::from_static("going away"),
+      }))
+      .unwrap();
+      while ws.read().is_ok() {}
+    });
+
+    let mut transport = connect_to(addr);
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    drop(transport);
+    server.join().unwrap();
+
+    // 2. Cut stream: returns `ResetWithoutClosingHandshake`, then `Ok(Some(WsFrame::Close))`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let ws = tungstenite::accept(stream).unwrap();
+      drop(ws);
+    });
+
+    let mut transport = connect_to(addr);
+    assert!(matches!(
+      transport.read_frame(Some(Duration::from_secs(2))),
+      Err(tungstenite::Error::Protocol(
+        ProtocolError::ResetWithoutClosingHandshake
+      ))
+    ));
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    drop(transport);
+    server.join().unwrap();
+
+    // 3. Our own close: `close()` returns `Ok(())`, subsequent reads return `Ok(Some(WsFrame::Close))`,
+    //    and a second `close()` returns `Ok(())`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut ws = tungstenite::accept(stream).unwrap();
+      let _ = ws.read();
+      let _ = ws.read();
+    });
+
+    let mut transport = connect_to(addr);
+    assert!(transport.close().is_ok());
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    assert_eq!(
+      transport.read_frame(Some(Duration::from_secs(2))).unwrap(),
+      Some(WsFrame::Close)
+    );
+    assert!(transport.close().is_ok());
+    drop(transport);
+    server.join().unwrap();
+  }
+}
+
+#[cfg(feature = "tokio-tungstenite")]
+mod tokio_tungstenite_ws {
+  use std::net::SocketAddr;
+
+  use ::http::{HeaderName, HeaderValue, StatusCode, Version, header::SET_COOKIE};
+  use futures_util::{SinkExt as _, StreamExt as _};
+  use tokio::{io::AsyncWriteExt as _, net::TcpListener};
+  use tokio_tungstenite::tungstenite::{
+    self, Message, Utf8Bytes,
+    error::ProtocolError,
+    handshake::server::{Request, Response},
+    protocol::{CloseFrame, frame::coding::CloseCode},
+  };
+
+  use super::*;
+
+  async fn connect_to(addr: SocketAddr) -> TokioTungsteniteTransport {
+    let opts = WsConnectOptions::new(format!("ws://{addr}/ws"))
+      .with_connect_timeout(Duration::from_secs(5))
+      .resolve()
+      .unwrap();
+    TokioTungsteniteConnector::new()
+      .connect(&opts)
+      .await
+      .unwrap()
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn a_close_frame_has_its_code_and_reason() {
+    // 1012 with reason
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      ws.close(Some(CloseFrame {
+        code: CloseCode::Restart,
+        reason: Utf8Bytes::from_static("server shutting down"),
+      }))
+      .await
+      .unwrap();
+      while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let mut transport = connect_to(addr).await;
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    let end = transport.end().expect("peer close frame must record end");
+    assert!(end.is_frame());
+    let frame = end.unwrap_frame_ref();
+    assert_eq!(frame.code(), 1012);
+    assert_eq!(frame.reason(), "server shutting down");
+    assert_eq!(
+      end,
+      &WsEnd::Frame(WsCloseFrame::new(
+        1012,
+        String::from("server shutting down")
+      ))
+    );
+    drop(transport);
+    server.await.unwrap();
+
+    // 1000 without a reason
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      ws.close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: Utf8Bytes::from_static(""),
+      }))
+      .await
+      .unwrap();
+      while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let mut transport = connect_to(addr).await;
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    let end = transport.end().expect("peer close frame must record end");
+    let frame = end.unwrap_frame_ref();
+    assert_eq!(frame.code(), 1000);
+    assert_eq!(frame.reason(), "");
+    assert_eq!(end, &WsEnd::Frame(WsCloseFrame::new(1000, String::new())));
+    drop(transport);
+    server.await.unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn a_close_frame_without_a_code_is_1005() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      ws.close(None).await.unwrap();
+      while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let mut transport = connect_to(addr).await;
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    let end = transport.end().expect("empty close frame must record end");
+    let frame = end.unwrap_frame_ref();
+    assert_eq!(frame.code(), 1005);
+    assert_eq!(frame.reason(), "");
+    assert_eq!(end, &WsEnd::Frame(WsCloseFrame::new(1005, String::new())));
+    drop(transport);
+    server.await.unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn a_cut_stream_is_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      ws.send(Message::Text("before-cut".into())).await.unwrap();
+      drop(ws);
+    });
+
+    let mut transport = connect_to(addr).await;
+    assert_eq!(
+      transport.read_frame().await.unwrap(),
+      Some(WsFrame::Text(String::from("before-cut")))
+    );
+    assert_eq!(transport.end(), None);
+
+    let err = transport.read_frame().await.unwrap_err();
+    assert!(
+      matches!(
+        err,
+        tungstenite::Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+      ),
+      "expected ResetWithoutClosingHandshake, got {err:?}"
+    );
+    assert_eq!(transport.end(), Some(&WsEnd::Eof));
+    assert!(transport.end().unwrap().is_eof());
+    drop(transport);
+    server.await.unwrap();
+
+    // Non-EOF protocol errors must leave `end` unset.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      let mut raw = ws.into_inner();
+      raw.write_all(&[0x8B, 0x00]).await.unwrap();
+      raw.flush().await.unwrap();
+    });
+
+    let mut transport = connect_to(addr).await;
+    let err = transport.read_frame().await.unwrap_err();
+    assert!(
+      !matches!(
+        err,
+        tungstenite::Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+      ),
+      "expected non-EOF protocol error, got {err:?}"
+    );
+    assert_eq!(transport.end(), None);
+    drop(transport);
+    server.await.unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn the_frame_wins_over_the_end_of_the_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      ws.close(Some(CloseFrame {
+        code: CloseCode::Restart,
+        reason: Utf8Bytes::from_static("deploying"),
+      }))
+      .await
+      .unwrap();
+      while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let expected = WsEnd::Frame(WsCloseFrame::new(1012, String::from("deploying")));
+    let mut transport = connect_to(addr).await;
+
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    assert_eq!(transport.end(), Some(&expected));
+
+    // Subsequent reads observe stream termination (`None`), which must not overwrite the peer
+    // close frame with `Eof`.
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    assert_eq!(transport.end(), Some(&expected));
+
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    assert_eq!(transport.end(), Some(&expected));
+
+    drop(transport);
+    server.await.unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn while_it_lives_there_is_no_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      let first = ws.next().await.unwrap().unwrap();
+      assert_eq!(first, Message::Text("hello".into()));
+      ws.send(Message::Text("world".into())).await.unwrap();
+
+      let close = ws.next().await.unwrap().unwrap();
+      assert!(matches!(close, Message::Close(_)));
+      let _ = ws.next().await;
+    });
+
+    let mut transport = connect_to(addr).await;
+    assert_eq!(transport.end(), None);
+
+    transport
+      .send_frame(WsFrame::Text(String::from("hello")))
+      .await
+      .unwrap();
+    assert_eq!(transport.end(), None);
+
+    assert_eq!(
+      transport.read_frame().await.unwrap(),
+      Some(WsFrame::Text(String::from("world")))
+    );
+    assert_eq!(transport.end(), None);
+
+    // Our own `close()` must not set `end`; only reading the peer's close reply does.
+    transport.close().await.unwrap();
+    assert_eq!(transport.end(), None);
+
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    assert_eq!(
+      transport.end(),
+      Some(&WsEnd::Frame(WsCloseFrame::new(1005, String::new())))
+    );
+
+    drop(transport);
+    server.await.unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn the_handshake_keeps_status_and_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws =
+        tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut resp: Response| {
+          resp.headers_mut().insert(
+            HeaderName::from_static("x-test"),
+            HeaderValue::from_static("1"),
+          );
+          Ok(resp)
+        })
+        .await
+        .unwrap();
+      let _ = ws.next().await;
+    });
+
+    let transport = connect_to(addr).await;
+    let handshake = transport.handshake().expect("handshake must be stored");
+    assert_eq!(handshake.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(handshake.status().as_u16(), 101);
+    assert_eq!(handshake.version(), Version::HTTP_11);
+    assert_eq!(handshake.headers().get("x-test").unwrap(), "1");
+    assert!(handshake.headers().contains_key("sec-websocket-accept"));
+    drop(transport);
+    server.await.unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn debug_shows_no_header() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws =
+        tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut resp: Response| {
+          resp
+            .headers_mut()
+            .insert(SET_COOKIE, HeaderValue::from_static("secret=1"));
+          resp.headers_mut().insert(
+            HeaderName::from_static("x-custom-hdr"),
+            HeaderValue::from_static("hidden-val"),
+          );
+          Ok(resp)
+        })
+        .await
+        .unwrap();
+      let _ = ws.next().await;
+    });
+
+    let transport = connect_to(addr).await;
+    let handshake = transport.handshake().expect("handshake must be stored");
+    assert_eq!(handshake.headers().get(SET_COOKIE).unwrap(), "secret=1");
+    let header_count = handshake.headers().len();
+
+    let dbg = format!("{transport:?}");
+    assert!(!dbg.contains("secret"), "Debug leaked cookie value: {dbg}");
+    assert!(
+      !dbg.to_ascii_lowercase().contains("set-cookie"),
+      "Debug leaked set-cookie header name: {dbg}"
+    );
+    assert!(
+      !dbg.contains("hidden-val"),
+      "Debug leaked non-cookie header value: {dbg}"
+    );
+    assert!(
+      !dbg.to_ascii_lowercase().contains("x-custom-hdr"),
+      "Debug leaked non-cookie header name: {dbg}"
+    );
+    assert!(
+      dbg.contains("101"),
+      "Debug should print handshake status: {dbg}"
+    );
+    assert!(
+      dbg.contains(&format!("handshake_headers_len: {header_count}")),
+      "Debug should print handshake header count: {dbg}"
+    );
+
+    drop(transport);
+    server.await.unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn read_frame_is_as_before() {
+    // 1. Peer close frame: returns `Ok(Some(WsFrame::Close))` on close and after stream end.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      ws.close(Some(CloseFrame {
+        code: CloseCode::Restart,
+        reason: Utf8Bytes::from_static("going away"),
+      }))
+      .await
+      .unwrap();
+      while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let mut transport = connect_to(addr).await;
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    drop(transport);
+    server.await.unwrap();
+
+    // 2. Cut stream: returns `ResetWithoutClosingHandshake`, then `Ok(Some(WsFrame::Close))`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      drop(ws);
+    });
+
+    let mut transport = connect_to(addr).await;
+    assert!(matches!(
+      transport.read_frame().await,
+      Err(tungstenite::Error::Protocol(
+        ProtocolError::ResetWithoutClosingHandshake
+      ))
+    ));
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    drop(transport);
+    server.await.unwrap();
+
+    // 3. Our own close: `close()` returns `Ok(())`, subsequent reads return `Ok(Some(WsFrame::Close))`,
+    //    and a second `close()` returns `Ok(())`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+      let _ = ws.next().await;
+      let _ = ws.next().await;
+    });
+
+    let mut transport = connect_to(addr).await;
+    assert!(transport.close().await.is_ok());
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    assert_eq!(transport.read_frame().await.unwrap(), Some(WsFrame::Close));
+    assert!(transport.close().await.is_ok());
+    drop(transport);
+    server.await.unwrap();
+  }
 }

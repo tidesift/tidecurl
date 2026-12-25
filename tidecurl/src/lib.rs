@@ -35,5 +35,10 @@ mod tests {
     );
     let _: fn(&crate::transport::FailedResponse<()>) -> &() =
       crate::transport::FailedResponse::error;
+    let close = crate::transport::WsCloseFrame::new(1000, String::from("ok"));
+    assert_eq!(close.code(), 1000);
+    assert_eq!(close.reason(), "ok");
+    assert!(crate::transport::WsEnd::Frame(close).is_frame());
+    assert!(crate::transport::WsEnd::Eof.is_eof());
   }
 }
