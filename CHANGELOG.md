@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Add `WsCloseFrame` and `WsEnd` plus default `handshake()` and `end()` methods on `SyncWsTransport` and `AsyncWsTransport` in `tidecurl-transport` (re-exported through `tidecurl::transport`), retaining the WebSocket upgrade response and peer close frame or EOF reason in `TungsteniteTransport` and `TokioTungsteniteTransport` without changing `read_frame()` return values, while omitting handshake headers from `Debug` output.
+
 ## 0.0.2 (2026-12-25)
 
 - Change of behaviour: add `DEFAULT_USER_AGENT` (`tidecurl/<version>`) in `tidecurl-transport` and initialize `HttpClientOptions::new()`, `HttpClientOptions::default()`, `WsConnectOptions::new()`, `WsConnectOptions::from_endpoint()`, `UreqTransport::new()`, and `ReqwestTransport::new()` with it; calling `without_user_agent()` now sends no `User-Agent` header across all four transports (`ureq`, `reqwest`, `tungstenite`, `tokio-tungstenite`), while per-request and default `User-Agent` headers keep precedence over the option.

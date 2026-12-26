@@ -42,8 +42,8 @@ pub use ws::shared_rustls_config;
 pub use ws::{
   AsyncWsConnector, AsyncWsTransport, BoxWsFuture, DEFAULT_CONNECT_TIMEOUT, DEFAULT_EVENT_BUFFER,
   DEFAULT_RECONNECT_INITIAL_DELAY, DEFAULT_RECONNECT_MAX_DELAY, ReconnectBoundsError,
-  ReconnectPolicy, ResolvedWsConnectOptions, SyncWsConnector, SyncWsTransport, WsConnectOptions,
-  WsFrame, WsOptionsError, WsTimeoutField,
+  ReconnectPolicy, ResolvedWsConnectOptions, SyncWsConnector, SyncWsTransport, WsCloseFrame,
+  WsConnectOptions, WsEnd, WsFrame, WsOptionsError, WsTimeoutField,
 };
 #[cfg(feature = "tokio-tungstenite")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio-tungstenite")))]

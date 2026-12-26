@@ -1,16 +1,34 @@
+use core::fmt;
 use std::sync::Arc;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use rustls::ClientConfig;
 use tokio_tungstenite::tungstenite;
 
-use super::{AsyncWsConnector, AsyncWsTransport, BoxWsFuture, ResolvedWsConnectOptions, WsFrame};
+use super::{
+  AsyncWsConnector, AsyncWsTransport, BoxWsFuture, ResolvedWsConnectOptions, WsEnd, WsFrame,
+};
 
 /// Asynchronous [`AsyncWsTransport`] backed by `tokio-tungstenite` + `rustls` (`webpki-roots`).
-#[derive(Debug)]
+///
+/// `Debug` output omits handshake headers (printing only the status and header count) so sensitive
+/// headers such as `set-cookie` are never leaked into logs.
 pub struct TokioTungsteniteTransport {
   stream:
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+  handshake: ::http::Response<()>,
+  end: Option<WsEnd>,
+}
+
+impl fmt::Debug for TokioTungsteniteTransport {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("TokioTungsteniteTransport")
+      .field("stream", &self.stream)
+      .field("handshake_status", &self.handshake.status())
+      .field("handshake_headers_len", &self.handshake.headers().len())
+      .field("end", &self.end)
+      .finish()
+  }
 }
 
 impl AsyncWsTransport for TokioTungsteniteTransport {
@@ -30,13 +48,33 @@ impl AsyncWsTransport for TokioTungsteniteTransport {
       loop {
         match self.stream.next().await {
           Some(Ok(msg)) => {
-            if let Some(frame) = super::tls::tungstenite_to_frame(msg) {
+            let (frame, end) = super::tls::tungstenite_to_frame(msg);
+            if let Some(end) = end {
+              self.end = Some(end);
+            }
+            if let Some(frame) = frame {
               return Ok(Some(frame));
             }
           }
           Some(Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed))
-          | None => return Ok(Some(WsFrame::Close)),
-          Some(Err(err)) => return Err(err),
+          | None => {
+            if self.end.is_none() {
+              self.end = Some(WsEnd::Eof);
+            }
+            return Ok(Some(WsFrame::Close));
+          }
+          Some(Err(err)) => {
+            if matches!(
+              err,
+              tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+              )
+            ) && self.end.is_none()
+            {
+              self.end = Some(WsEnd::Eof);
+            }
+            return Err(err);
+          }
         }
       }
     })
@@ -51,6 +89,14 @@ impl AsyncWsTransport for TokioTungsteniteTransport {
         Err(err) => Err(err),
       }
     })
+  }
+
+  fn handshake(&self) -> Option<&::http::Response<()>> {
+    Some(&self.handshake)
+  }
+
+  fn end(&self) -> Option<&WsEnd> {
+    self.end.as_ref()
   }
 }
 
@@ -99,7 +145,7 @@ impl AsyncWsConnector for TokioTungsteniteConnector {
 
       let connect_fut =
         tokio_tungstenite::connect_async_tls_with_config(req, None, true, Some(connector));
-      let (stream, _response) = match options.connect_timeout() {
+      let (stream, response) = match options.connect_timeout() {
         Some(timeout) => tokio::time::timeout(timeout, connect_fut)
           .await
           .map_err(|_| {
@@ -111,7 +157,11 @@ impl AsyncWsConnector for TokioTungsteniteConnector {
         None => connect_fut.await?,
       };
 
-      Ok(TokioTungsteniteTransport { stream })
+      Ok(TokioTungsteniteTransport {
+        stream,
+        handshake: response.map(|_| ()),
+        end: None,
+      })
     })
   }
 }
